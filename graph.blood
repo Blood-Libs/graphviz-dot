@@ -1,0 +1,1000 @@
+/// Flattened/resolved Graphviz DOT graph model and deterministic static graph analyzer.
+///
+/// `ResolvedGraph.from_dot` expands edge chains (`a -> b -> c`), evaluates subgraph edge
+/// endpoints as Cartesian products (`{ a b } -> { c d }`), applies lexically scoped
+/// `node [...]` / `edge [...]` defaults, deduplicates edges under `strict` (merging explicit
+/// attributes), and preserves cluster (`cluster*`) metadata.
+///
+/// All analysis algorithms are 100% pure (`caps: []`), deterministic (using `std.SecureMap`
+/// with a fixed SipHash key and encounter-ordered dense indices), and iterative (stack-safe).
+namespace graphviz_dot
+
+priv const UNVISITED: u64 = 0xffff_ffff_ffff_ffffu64
+
+/// A resolved node with its merged default and explicit attributes.
+@derive(Eq, Show)
+pub struct ResolvedNode {
+    pub id: str,
+    pub attrs: Vec<Attr>,
+}
+
+/// Look up an attribute on a `ResolvedNode` by exact key name.
+pub fn ResolvedNode.attr(n: ResolvedNode, key: str) -> Option<Id> {
+    find_attr_value(n.attrs, key)
+}
+
+/// A resolved flattened edge between two node IDs with optional ports and merged attributes.
+@derive(Eq, Show)
+pub struct ResolvedEdge {
+    pub from: str,
+    pub to: str,
+    pub from_port: Option<Port>,
+    pub to_port: Option<Port>,
+    pub attrs: Vec<Attr>,
+}
+
+/// Look up an attribute on a `ResolvedEdge` by exact key name.
+pub fn ResolvedEdge.attr(e: ResolvedEdge, key: str) -> Option<Id> {
+    find_attr_value(e.attrs, key)
+}
+
+/// Metadata for a Graphviz cluster subgraph (`subgraph cluster* { ... }`).
+@derive(Eq, Show)
+pub struct ResolvedCluster {
+    pub id: str,
+    pub parent: Option<str>,
+    pub attrs: Vec<Attr>,
+    pub nodes: Vec<str>,
+}
+
+/// Look up an attribute on a `ResolvedCluster` by exact key name.
+pub fn ResolvedCluster.attr(c: ResolvedCluster, key: str) -> Option<Id> {
+    find_attr_value(c.attrs, key)
+}
+
+/// Flattened Graphviz DOT graph with indexed adjacency lists for deterministic graph analysis.
+pub struct ResolvedGraph {
+    pub strict: bool,
+    pub directed: bool,
+    pub id: Option<str>,
+    pub attrs: Vec<Attr>,
+    pub nodes: Vec<ResolvedNode>,
+    pub edges: Vec<ResolvedEdge>,
+    pub clusters: Vec<ResolvedCluster>,
+    priv node_index: std.SecureMap<str, u64>,
+    priv out_adj: Vec<Vec<u64>>,
+    priv in_adj: Vec<Vec<u64>>,
+    priv undir_adj: Vec<Vec<(u64, u64)>>,
+}
+
+/// Look up an attribute by key in an attribute slice.
+pub fn find_attr_value(attrs: Vec<Attr>, key: str) -> Option<Id> {
+    for i in 0u64..attrs.len() {
+        if attrs[i].key.value == key {
+            return .Some(attrs[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Look up an attribute by ASCII case-insensitive key in an attribute slice.
+pub fn find_attr_value_icase(attrs: Vec<Attr>, key_lower: str) -> Option<Id> {
+    for i in 0u64..attrs.len() {
+        if eq_ignore_ascii_case(attrs[i].key.value, key_lower) {
+            return .Some(attrs[i].value.clone())
+        }
+    }
+    .None
+}
+
+// --- Internal Builder Structures ---
+
+priv struct AttrBag {
+    attrs: Vec<Attr>,
+    index: std.SecureMap<str, u64>,
+}
+
+priv fn AttrBag.new() -> AttrBag {
+    AttrBag {
+        attrs: Vec.new<Attr>(),
+        index: new_str_map<u64>(),
+    }
+}
+
+priv fn AttrBag.set(mut bag: AttrBag, move attr: Attr) {
+    if bag.index.get_cloned_str(attr.key.value) is .Some(i) {
+        bag.attrs[i] = move attr
+    } else {
+        let idx: u64 = bag.attrs.len()
+        bag.index.insert(attr.key.value.clone(), idx)
+        bag.attrs.push(move attr)
+    }
+}
+
+priv fn AttrBag.merge(mut bag: AttrBag, more: Vec<Attr>) {
+    for i in 0u64..more.len() {
+        bag.set(move more[i].clone())
+    }
+}
+
+priv fn AttrBag.duplicate(bag: AttrBag) -> AttrBag {
+    let out: AttrBag = AttrBag.new()
+    for i in 0u64..bag.attrs.len() {
+        out.set(move bag.attrs[i].clone())
+    }
+    out
+}
+
+priv struct EndpointRef {
+    node_id: str,
+    port: Option<Port>,
+}
+
+priv struct NodeBuilder {
+    id: str,
+    attrs: AttrBag,
+}
+
+priv struct EdgeBuilder {
+    from: str,
+    to: str,
+    from_port: Option<Port>,
+    to_port: Option<Port>,
+    attrs: AttrBag,
+}
+
+priv struct ClusterBuilder {
+    id: str,
+    parent: Option<str>,
+    attrs: AttrBag,
+    nodes: Vec<str>,
+    node_seen: std.SecureMap<str, bool>,
+}
+
+priv struct GraphBuilder {
+    strict: bool,
+    directed: bool,
+    id: Option<str>,
+    graph_attrs: AttrBag,
+    nodes: Vec<NodeBuilder>,
+    node_index: std.SecureMap<str, u64>,
+    edges: Vec<EdgeBuilder>,
+    strict_edge_index: std.SecureMap<str, u64>,
+    clusters: Vec<ClusterBuilder>,
+    cluster_index: std.SecureMap<str, u64>,
+}
+
+priv fn GraphBuilder.new(strict: bool, directed: bool, move id: Option<str>) -> GraphBuilder {
+    GraphBuilder {
+        strict,
+        directed,
+        id,
+        graph_attrs: AttrBag.new(),
+        nodes: Vec.new<NodeBuilder>(),
+        node_index: new_str_map<u64>(),
+        edges: Vec.new<EdgeBuilder>(),
+        strict_edge_index: new_str_map<u64>(),
+        clusters: Vec.new<ClusterBuilder>(),
+        cluster_index: new_str_map<u64>(),
+    }
+}
+
+priv fn edge_pair_key(a: str, b: str) -> str {
+    "${a.len()}:${a}:${b}"
+}
+
+priv fn undir_edge_pair_key(a: str, b: str) -> str {
+    if a <= b {
+        edge_pair_key(a, b)
+    } else {
+        edge_pair_key(b, a)
+    }
+}
+
+priv fn GraphBuilder.ensure_node(
+    mut b: GraphBuilder,
+    node_id: str,
+    node_defaults: AttrBag,
+    active_clusters: Vec<u64>,
+) -> u64 {
+    let idx: u64 = if b.node_index.get_cloned_str(node_id) is .Some(existing) {
+        existing
+    } else {
+        let new_idx: u64 = b.nodes.len()
+        b.node_index.insert(node_id.clone(), new_idx)
+        b.nodes.push(NodeBuilder {
+            id: node_id.clone(),
+            attrs: node_defaults.duplicate(),
+        })
+        new_idx
+    }
+    for ci in 0u64..active_clusters.len() {
+        let c_idx: u64 = active_clusters[ci]
+        if !b.clusters[c_idx].node_seen.contains_str(node_id) {
+            b.clusters[c_idx].node_seen.insert(node_id.clone(), true)
+            b.clusters[c_idx].nodes.push(node_id.clone())
+        }
+    }
+    idx
+}
+
+priv fn GraphBuilder.add_edge(
+    mut b: GraphBuilder,
+    from: str,
+    to: str,
+    move from_port: Option<Port>,
+    move to_port: Option<Port>,
+    edge_defaults: AttrBag,
+    explicit_attrs: Vec<Attr>,
+) {
+    if b.strict {
+        let key: str = if b.directed {
+            edge_pair_key(from, to)
+        } else {
+            undir_edge_pair_key(from, to)
+        }
+        if b.strict_edge_index.get_cloned_str(key) is .Some(existing) {
+            b.edges[existing].attrs.merge(explicit_attrs)
+            if b.edges[existing].from_port.is_none() && from_port.is_some() {
+                b.edges[existing].from_port = from_port
+            }
+            if b.edges[existing].to_port.is_none() && to_port.is_some() {
+                b.edges[existing].to_port = to_port
+            }
+            return
+        }
+        let e_idx: u64 = b.edges.len()
+        b.strict_edge_index.insert(move key, e_idx)
+        let bag: AttrBag = edge_defaults.duplicate()
+        bag.merge(explicit_attrs)
+        b.edges.push(EdgeBuilder {
+            from: from.clone(),
+            to: to.clone(),
+            from_port,
+            to_port,
+            attrs: bag,
+        })
+        return
+    }
+    let bag: AttrBag = edge_defaults.duplicate()
+    bag.merge(explicit_attrs)
+    b.edges.push(EdgeBuilder {
+        from: from.clone(),
+        to: to.clone(),
+        from_port,
+        to_port,
+        attrs: bag,
+    })
+}
+
+priv fn push_unique_node_name(mut list: Vec<str>, mut seen: std.SecureMap<str, bool>, name: str) {
+    if !seen.contains_str(name) {
+        seen.insert(name.clone(), true)
+        list.push(name.clone())
+    }
+}
+
+priv fn GraphBuilder.eval_subgraph(
+    mut b: GraphBuilder,
+    sg: Subgraph,
+    parent_node_defaults: AttrBag,
+    parent_edge_defaults: AttrBag,
+    mut active_clusters: Vec<u64>,
+    depth: u64,
+) -> Vec<str> {
+    let touched: Vec<str> = Vec.new<str>()
+    if depth > MAX_DEPTH {
+        return touched
+    }
+    let touched_seen: std.SecureMap<str, bool> = new_str_map<bool>()
+    let node_defaults: AttrBag = parent_node_defaults.duplicate()
+    let edge_defaults: AttrBag = parent_edge_defaults.duplicate()
+
+    let pushed_cluster: bool = false
+    let this_cluster_idx: Option<u64> = .None
+
+    if sg.id is .Some(sg_id) {
+        if starts_with_ignore_ascii_case(sg_id.value, "cluster") {
+            let c_idx: u64 = if b.cluster_index.get_cloned_str(sg_id.value) is .Some(existing) {
+                existing
+            } else {
+                let parent_name: Option<str> = if active_clusters.is_empty() {
+                    .None
+                } else {
+                    let p_idx: u64 = active_clusters[active_clusters.len() - 1u64]
+                    .Some(b.clusters[p_idx].id.clone())
+                }
+                let new_c_idx: u64 = b.clusters.len()
+                b.cluster_index.insert(sg_id.value.clone(), new_c_idx)
+                b.clusters.push(ClusterBuilder {
+                    id: sg_id.value.clone(),
+                    parent: parent_name,
+                    attrs: AttrBag.new(),
+                    nodes: Vec.new<str>(),
+                    node_seen: new_str_map<bool>(),
+                })
+                new_c_idx
+            }
+            active_clusters.push(c_idx)
+            pushed_cluster = true
+            this_cluster_idx = .Some(c_idx)
+        }
+    }
+
+    b.eval_stmts(
+        sg.stmts,
+        mut node_defaults,
+        mut edge_defaults,
+        mut active_clusters,
+        false,
+        this_cluster_idx,
+        mut touched,
+        mut touched_seen,
+        depth + 1u64,
+    )
+
+    if pushed_cluster {
+        let new_len: u64 = active_clusters.len() - 1u64
+        active_clusters.truncate(new_len)
+    }
+
+    touched
+}
+
+priv fn GraphBuilder.eval_endpoint(
+    mut b: GraphBuilder,
+    ep: EdgeEndpoint,
+    node_defaults: AttrBag,
+    edge_defaults: AttrBag,
+    mut active_clusters: Vec<u64>,
+    mut touched: Vec<str>,
+    mut touched_seen: std.SecureMap<str, bool>,
+    depth: u64,
+) -> Vec<EndpointRef> {
+    let refs: Vec<EndpointRef> = Vec.new<EndpointRef>()
+    match ep {
+        .Node(nid) => {
+            let _ = b.ensure_node(nid.id.value, node_defaults, active_clusters)
+            push_unique_node_name(mut touched, mut touched_seen, nid.id.value)
+            refs.push(EndpointRef {
+                node_id: nid.id.value.clone(),
+                port: nid.port.clone(),
+            })
+        }
+        .Subgraph(sg) => {
+            let sg_nodes: Vec<str> = b.eval_subgraph(sg, node_defaults, edge_defaults, mut active_clusters, depth)
+            for i in 0u64..sg_nodes.len() {
+                push_unique_node_name(mut touched, mut touched_seen, sg_nodes[i])
+                refs.push(EndpointRef {
+                    node_id: sg_nodes[i].clone(),
+                    port: .None,
+                })
+            }
+        }
+    }
+    refs
+}
+
+priv fn GraphBuilder.eval_stmts(
+    mut b: GraphBuilder,
+    stmts: Vec<Stmt>,
+    mut node_defaults: AttrBag,
+    mut edge_defaults: AttrBag,
+    mut active_clusters: Vec<u64>,
+    is_root: bool,
+    this_cluster_idx: Option<u64>,
+    mut touched: Vec<str>,
+    mut touched_seen: std.SecureMap<str, bool>,
+    depth: u64,
+) {
+    if depth > MAX_DEPTH + 1u64 {
+        return
+    }
+    for i in 0u64..stmts.len() {
+        match stmts[i] {
+            .NodeStmt { node_id, attrs } => {
+                let n_idx: u64 = b.ensure_node(node_id.id.value, node_defaults, active_clusters)
+                b.nodes[n_idx].attrs.merge(attrs)
+                push_unique_node_name(mut touched, mut touched_seen, node_id.id.value)
+            }
+            .EdgeStmt { lhs, rhs, attrs } => {
+                let prev_refs: Vec<EndpointRef> = b.eval_endpoint(
+                    lhs,
+                    node_defaults,
+                    edge_defaults,
+                    mut active_clusters,
+                    mut touched,
+                    mut touched_seen,
+                    depth,
+                )
+                for r_i in 0u64..rhs.len() {
+                    let next_refs: Vec<EndpointRef> = b.eval_endpoint(
+                        rhs[r_i],
+                        node_defaults,
+                        edge_defaults,
+                        mut active_clusters,
+                        mut touched,
+                        mut touched_seen,
+                        depth,
+                    )
+                    for p_i in 0u64..prev_refs.len() {
+                        for n_i in 0u64..next_refs.len() {
+                            b.add_edge(
+                                prev_refs[p_i].node_id,
+                                next_refs[n_i].node_id,
+                                move prev_refs[p_i].port.clone(),
+                                move next_refs[n_i].port.clone(),
+                                edge_defaults,
+                                attrs,
+                            )
+                        }
+                    }
+                    prev_refs = next_refs
+                }
+            }
+            .AttrStmt { target, attrs } => {
+                match target {
+                    .Graph => {
+                        if is_root {
+                            b.graph_attrs.merge(attrs)
+                        } else if this_cluster_idx is .Some(ci) {
+                            b.clusters[ci].attrs.merge(attrs)
+                        }
+                    }
+                    .Node => {
+                        node_defaults.merge(attrs)
+                    }
+                    .Edge => {
+                        edge_defaults.merge(attrs)
+                    }
+                }
+            }
+            .GraphAttr(attr) => {
+                if is_root {
+                    b.graph_attrs.set(move attr.clone())
+                } else if this_cluster_idx is .Some(ci) {
+                    b.clusters[ci].attrs.set(move attr.clone())
+                }
+            }
+            .Subgraph(sg) => {
+                let sg_nodes: Vec<str> = b.eval_subgraph(sg, node_defaults, edge_defaults, mut active_clusters, depth)
+                for s_i in 0u64..sg_nodes.len() {
+                    push_unique_node_name(mut touched, mut touched_seen, sg_nodes[s_i])
+                }
+            }
+        }
+    }
+}
+
+/// Flatten and resolve a parsed `DotGraph` into a `ResolvedGraph` with indexed adjacency lists.
+pub fn ResolvedGraph.from_dot(dot: DotGraph) -> ResolvedGraph {
+    let graph_id: Option<str> = if dot.id is .Some(gid) { .Some(gid.value.clone()) } else { .None }
+    let b: GraphBuilder = GraphBuilder.new(dot.strict, dot.directed, move graph_id)
+    let node_defaults: AttrBag = AttrBag.new()
+    let edge_defaults: AttrBag = AttrBag.new()
+    let active_clusters: Vec<u64> = Vec.new<u64>()
+    let touched: Vec<str> = Vec.new<str>()
+    let touched_seen: std.SecureMap<str, bool> = new_str_map<bool>()
+
+    b.eval_stmts(
+        dot.stmts,
+        mut node_defaults,
+        mut edge_defaults,
+        mut active_clusters,
+        true,
+        .None,
+        mut touched,
+        mut touched_seen,
+        0u64,
+    )
+
+    let n: u64 = b.nodes.len()
+    let nodes: Vec<ResolvedNode> = Vec.with_capacity<ResolvedNode>(n)
+    let out_adj: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    let in_adj: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    let undir_adj: Vec<Vec<(u64, u64)>> = Vec.with_capacity<Vec<(u64, u64)>>(n)
+
+    for i in 0u64..n {
+        nodes.push(ResolvedNode {
+            id: b.nodes[i].id.clone(),
+            attrs: b.nodes[i].attrs.attrs.clone(),
+        })
+        out_adj.push(Vec.new<u64>())
+        in_adj.push(Vec.new<u64>())
+        undir_adj.push(Vec.new<(u64, u64)>())
+    }
+
+    let m: u64 = b.edges.len()
+    let edges: Vec<ResolvedEdge> = Vec.with_capacity<ResolvedEdge>(m)
+    for ei in 0u64..m {
+        let e_from: str = b.edges[ei].from.clone()
+        let e_to: str = b.edges[ei].to.clone()
+        if b.node_index.get_cloned_str(e_from) is .Some(u) {
+            if b.node_index.get_cloned_str(e_to) is .Some(v) {
+                if b.directed {
+                    out_adj[u].push(v)
+                    in_adj[v].push(u)
+                } else {
+                    if u == v {
+                        out_adj[u].push(u)
+                        in_adj[u].push(u)
+                        undir_adj[u].push((u, ei))
+                    } else {
+                        out_adj[u].push(v)
+                        out_adj[v].push(u)
+                        in_adj[u].push(v)
+                        in_adj[v].push(u)
+                        undir_adj[u].push((v, ei))
+                        undir_adj[v].push((u, ei))
+                    }
+                }
+            }
+        }
+        edges.push(ResolvedEdge {
+            from: e_from,
+            to: e_to,
+            from_port: b.edges[ei].from_port.clone(),
+            to_port: b.edges[ei].to_port.clone(),
+            attrs: b.edges[ei].attrs.attrs.clone(),
+        })
+    }
+
+    let clusters: Vec<ResolvedCluster> = Vec.with_capacity<ResolvedCluster>(b.clusters.len())
+    for ci in 0u64..b.clusters.len() {
+        clusters.push(ResolvedCluster {
+            id: b.clusters[ci].id.clone(),
+            parent: b.clusters[ci].parent.clone(),
+            attrs: b.clusters[ci].attrs.attrs.clone(),
+            nodes: b.clusters[ci].nodes.clone(),
+        })
+    }
+
+    ResolvedGraph {
+        strict: b.strict,
+        directed: b.directed,
+        id: b.id,
+        attrs: b.graph_attrs.attrs,
+        nodes,
+        edges,
+        clusters,
+        node_index: b.node_index,
+        out_adj,
+        in_adj,
+        undir_adj,
+    }
+}
+
+// --- Static Graph Analyzer Queries & Algorithms ---
+
+/// Total number of resolved nodes in the graph.
+pub fn ResolvedGraph.node_count(g: ResolvedGraph) -> u64 {
+    g.nodes.len()
+}
+
+/// Total number of resolved edges in the graph.
+pub fn ResolvedGraph.edge_count(g: ResolvedGraph) -> u64 {
+    g.edges.len()
+}
+
+/// True iff the graph contains a node with the given `id`.
+pub fn ResolvedGraph.has_node(g: ResolvedGraph, id: str) -> bool {
+    g.node_index.contains_str(id)
+}
+
+/// Return a clone of the resolved node with `id`, if present.
+pub fn ResolvedGraph.get_node(g: ResolvedGraph, id: str) -> Option<ResolvedNode> {
+    if g.node_index.get_cloned_str(id) is .Some(idx) {
+        .Some(g.nodes[idx].clone())
+    } else {
+        .None
+    }
+}
+
+/// Look up a top-level graph attribute by exact key name.
+pub fn ResolvedGraph.attr(g: ResolvedGraph, key: str) -> Option<Id> {
+    find_attr_value(g.attrs, key)
+}
+
+/// Return all cluster subgraphs (`cluster*`) discovered during resolution.
+pub fn ResolvedGraph.clusters(g: ResolvedGraph) -> Vec<ResolvedCluster> {
+    g.clusters.clone()
+}
+
+/// Number of incoming edges to `id` (or incident edges in an undirected graph); `0` if absent.
+pub fn ResolvedGraph.in_degree(g: ResolvedGraph, id: str) -> u64 {
+    if g.node_index.get_cloned_str(id) is .Some(idx) {
+        g.in_adj[idx].len()
+    } else {
+        0u64
+    }
+}
+
+/// Number of outgoing edges from `id` (or incident edges in an undirected graph); `0` if absent.
+pub fn ResolvedGraph.out_degree(g: ResolvedGraph, id: str) -> u64 {
+    if g.node_index.get_cloned_str(id) is .Some(idx) {
+        g.out_adj[idx].len()
+    } else {
+        0u64
+    }
+}
+
+/// Unique outgoing neighbors of `id` (or adjacent nodes in an undirected graph) in encounter order.
+pub fn ResolvedGraph.neighbors(g: ResolvedGraph, id: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let .Some(idx) = g.node_index.get_cloned_str(id) else {
+        return out
+    }
+    let seen: std.SecureMap<u64, bool> = new_u64_map<bool>()
+    let adj_len: u64 = g.out_adj[idx].len()
+    for i in 0u64..adj_len {
+        let v: u64 = g.out_adj[idx][i]
+        if !seen.contains(v) {
+            seen.insert(v, true)
+            out.push(g.nodes[v].id.clone())
+        }
+    }
+    out
+}
+
+/// Unique incoming predecessors of `id` in encounter order.
+pub fn ResolvedGraph.predecessors(g: ResolvedGraph, id: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let .Some(idx) = g.node_index.get_cloned_str(id) else {
+        return out
+    }
+    let seen: std.SecureMap<u64, bool> = new_u64_map<bool>()
+    let adj_len: u64 = g.in_adj[idx].len()
+    for i in 0u64..adj_len {
+        let u: u64 = g.in_adj[idx][i]
+        if !seen.contains(u) {
+            seen.insert(u, true)
+            out.push(g.nodes[u].id.clone())
+        }
+    }
+    out
+}
+
+/// Nodes with `in_degree == 0` in deterministic encounter order.
+pub fn ResolvedGraph.roots(g: ResolvedGraph) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0u64..g.nodes.len() {
+        if g.in_adj[i].len() == 0u64 {
+            out.push(g.nodes[i].id.clone())
+        }
+    }
+    out
+}
+
+/// Nodes with `out_degree == 0` in deterministic encounter order.
+pub fn ResolvedGraph.leaves(g: ResolvedGraph) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0u64..g.nodes.len() {
+        if g.out_adj[i].len() == 0u64 {
+            out.push(g.nodes[i].id.clone())
+        }
+    }
+    out
+}
+
+/// Extract a closed cycle `[v, ..., u, v]` from active DFS `path` starting at `start_pos`.
+priv fn extract_cycle(g: ResolvedGraph, path: Vec<u64>, start_pos: u64, closing_node: u64) -> Vec<str> {
+    let cyc: Vec<str> = Vec.with_capacity<str>((path.len() - start_pos) + 1u64)
+    for k in start_pos..path.len() {
+        cyc.push(g.nodes[path[k]].id.clone())
+    }
+    cyc.push(g.nodes[closing_node].id.clone())
+    cyc
+}
+
+/// Iterative DFS cycle finder returning a closed cycle `[v, ..., v]` if any cycle exists.
+/// Supports directed graphs (3-color DFS) and undirected graphs (edge-indexed DFS detecting
+/// self-loops, parallel multi-edges, and simple cycles) without recursion.
+pub fn ResolvedGraph.find_cycle(g: ResolvedGraph) -> Option<Vec<str>> {
+    let n: u64 = g.nodes.len()
+    if n == 0u64 { return .None }
+
+    // 0 = unvisited (white), 1 = active on stack (gray), 2 = finished (black)
+    let color: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let pos_in_path: Vec<u64> = Vec.filled<u64>(n, UNVISITED)
+    let path: Vec<u64> = Vec.new<u64>()
+
+    if g.directed {
+        let stack: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+        for start in 0u64..n {
+            if color[start] != 0u8 { continue }
+            color[start] = 1u8
+            pos_in_path[start] = path.len()
+            path.push(start)
+            stack.push((start, 0u64))
+
+            while !stack.is_empty() {
+                let top_i: u64 = stack.len() - 1u64
+                let u: u64 = stack[top_i].0
+                let edge_i: u64 = stack[top_i].1
+                if edge_i < g.out_adj[u].len() {
+                    stack[top_i].1 = edge_i + 1u64
+                    let v: u64 = g.out_adj[u][edge_i]
+                    if color[v] == 1u8 {
+                        return .Some(extract_cycle(g, path, pos_in_path[v], v))
+                    }
+                    if color[v] == 0u8 {
+                        color[v] = 1u8
+                        pos_in_path[v] = path.len()
+                        path.push(v)
+                        stack.push((v, 0u64))
+                    }
+                } else {
+                    stack.truncate(top_i)
+                    let p_last: u64 = path.len() - 1u64
+                    path.truncate(p_last)
+                    pos_in_path[u] = UNVISITED
+                    color[u] = 2u8
+                }
+            }
+        }
+        return .None
+    }
+
+    // Undirected graph: track the incoming edge ID per node so we do not backtrack
+    // along the identical edge while still catching self-loops and parallel edges.
+    let parent_edge: Vec<u64> = Vec.filled<u64>(n, UNVISITED)
+    let stack: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    for start in 0u64..n {
+        if color[start] != 0u8 { continue }
+        color[start] = 1u8
+        pos_in_path[start] = path.len()
+        parent_edge[start] = UNVISITED
+        path.push(start)
+        stack.push((start, 0u64))
+
+        while !stack.is_empty() {
+            let top_i: u64 = stack.len() - 1u64
+            let u: u64 = stack[top_i].0
+            let edge_i: u64 = stack[top_i].1
+            if edge_i < g.undir_adj[u].len() {
+                stack[top_i].1 = edge_i + 1u64
+                let (v, eid): (u64, u64) = g.undir_adj[u][edge_i]
+                if eid == parent_edge[u] { continue }
+                if color[v] == 1u8 {
+                    return .Some(extract_cycle(g, path, pos_in_path[v], v))
+                }
+                if color[v] == 0u8 {
+                    color[v] = 1u8
+                    pos_in_path[v] = path.len()
+                    parent_edge[v] = eid
+                    path.push(v)
+                    stack.push((v, 0u64))
+                }
+            } else {
+                stack.truncate(top_i)
+                let p_last: u64 = path.len() - 1u64
+                path.truncate(p_last)
+                pos_in_path[u] = UNVISITED
+                color[u] = 2u8
+            }
+        }
+    }
+    .None
+}
+
+/// True iff the graph contains at least one cycle (iterative, stack-safe).
+pub fn ResolvedGraph.has_cycle(g: ResolvedGraph) -> bool {
+    g.find_cycle().is_some()
+}
+
+/// Deterministic Kahn's topological sort.
+/// Returns `.Some(order)` iff the graph is acyclic (and directed, or undirected with 0 edges);
+/// returns `.None` if any cycle prevents a topological ordering.
+pub fn ResolvedGraph.topological_sort(g: ResolvedGraph) -> Option<Vec<str>> {
+    let n: u64 = g.nodes.len()
+    if !g.directed {
+        if g.edges.is_empty() {
+            let out: Vec<str> = Vec.with_capacity<str>(n)
+            for i in 0u64..n {
+                out.push(g.nodes[i].id.clone())
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+
+    let in_deg: Vec<u64> = Vec.with_capacity<u64>(n)
+    let queue: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..n {
+        let d: u64 = g.in_adj[i].len()
+        in_deg.push(d)
+        if d == 0u64 {
+            queue.push(i)
+        }
+    }
+
+    let order: Vec<str> = Vec.with_capacity<str>(n)
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let u: u64 = queue[head]
+        head += 1u64
+        order.push(g.nodes[u].id.clone())
+        let adj_len: u64 = g.out_adj[u].len()
+        for j in 0u64..adj_len {
+            let v: u64 = g.out_adj[u][j]
+            in_deg[v] -= 1u64
+            if in_deg[v] == 0u64 {
+                queue.push(v)
+            }
+        }
+    }
+
+    if order.len() == n {
+        .Some(order)
+    } else {
+        .None
+    }
+}
+
+/// Iterative Tarjan's Strongly Connected Components (stack-safe, deterministic).
+/// Returns components in reverse topological order of the condensation DAG (sinks first),
+/// with each component's root node listed first.
+pub fn ResolvedGraph.strongly_connected_components(g: ResolvedGraph) -> Vec<Vec<str>> {
+    let n: u64 = g.nodes.len()
+    let sccs: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    if n == 0u64 { return sccs }
+
+    let disc: Vec<u64> = Vec.filled<u64>(n, UNVISITED)
+    let low: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let on_stack: Vec<bool> = Vec.filled<bool>(n, false)
+    let tarjan_stack: Vec<u64> = Vec.new<u64>()
+    let call_stack: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let timer: u64 = 0u64
+
+    for start in 0u64..n {
+        if disc[start] != UNVISITED { continue }
+        disc[start] = timer
+        low[start] = timer
+        timer += 1u64
+        tarjan_stack.push(start)
+        on_stack[start] = true
+        call_stack.push((start, 0u64))
+
+        while !call_stack.is_empty() {
+            let top_i: u64 = call_stack.len() - 1u64
+            let u: u64 = call_stack[top_i].0
+            let edge_i: u64 = call_stack[top_i].1
+
+            if edge_i < g.out_adj[u].len() {
+                call_stack[top_i].1 = edge_i + 1u64
+                let v: u64 = g.out_adj[u][edge_i]
+                if disc[v] == UNVISITED {
+                    disc[v] = timer
+                    low[v] = timer
+                    timer += 1u64
+                    tarjan_stack.push(v)
+                    on_stack[v] = true
+                    call_stack.push((v, 0u64))
+                } else if on_stack[v] {
+                    if disc[v] < low[u] {
+                        low[u] = disc[v]
+                    }
+                }
+            } else {
+                call_stack.truncate(top_i)
+                if low[u] == disc[u] {
+                    let rev: Vec<u64> = Vec.new<u64>()
+                    while !tarjan_stack.is_empty() {
+                        let last_i: u64 = tarjan_stack.len() - 1u64
+                        let w: u64 = tarjan_stack[last_i]
+                        tarjan_stack.truncate(last_i)
+                        on_stack[w] = false
+                        rev.push(w)
+                        if w == u { break }
+                    }
+                    let comp: Vec<str> = Vec.with_capacity<str>(rev.len())
+                    let k: u64 = rev.len()
+                    while k > 0u64 {
+                        k -= 1u64
+                        comp.push(g.nodes[rev[k]].id.clone())
+                    }
+                    sccs.push(move comp)
+                }
+                if !call_stack.is_empty() {
+                    let p: u64 = call_stack[call_stack.len() - 1u64].0
+                    if low[u] < low[p] {
+                        low[p] = low[u]
+                    }
+                }
+            }
+        }
+    }
+
+    sccs
+}
+
+/// Deterministic BFS traversal returning `start` and all nodes reachable from `start`.
+/// Returns an empty vector if `start` is not present in the graph.
+pub fn ResolvedGraph.reachable_from(g: ResolvedGraph, start: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let .Some(s_idx) = g.node_index.get_cloned_str(start) else {
+        return out
+    }
+    let n: u64 = g.nodes.len()
+    let visited: Vec<bool> = Vec.filled<bool>(n, false)
+    let queue: Vec<u64> = Vec.new<u64>()
+    visited[s_idx] = true
+    queue.push(s_idx)
+
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let u: u64 = queue[head]
+        head += 1u64
+        out.push(g.nodes[u].id.clone())
+        let adj_len: u64 = g.out_adj[u].len()
+        for i in 0u64..adj_len {
+            let v: u64 = g.out_adj[u][i]
+            if !visited[v] {
+                visited[v] = true
+                queue.push(v)
+            }
+        }
+    }
+    out
+}
+
+/// Deterministic BFS shortest unweighted path from `from` to `to` (inclusive of both endpoints).
+/// Returns `.None` if either node is absent or `to` is unreachable from `from`.
+pub fn ResolvedGraph.shortest_path(g: ResolvedGraph, from: str, to: str) -> Option<Vec<str>> {
+    let .Some(s_idx) = g.node_index.get_cloned_str(from) else {
+        return .None
+    }
+    let .Some(t_idx) = g.node_index.get_cloned_str(to) else {
+        return .None
+    }
+    if s_idx == t_idx {
+        let single: Vec<str> = Vec.with_capacity<str>(1u64)
+        single.push(g.nodes[s_idx].id.clone())
+        return .Some(single)
+    }
+
+    let n: u64 = g.nodes.len()
+    let visited: Vec<bool> = Vec.filled<bool>(n, false)
+    let parent: Vec<u64> = Vec.filled<u64>(n, UNVISITED)
+    let queue: Vec<u64> = Vec.new<u64>()
+    visited[s_idx] = true
+    queue.push(s_idx)
+
+    let found: bool = false
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let u: u64 = queue[head]
+        head += 1u64
+        let adj_len: u64 = g.out_adj[u].len()
+        for i in 0u64..adj_len {
+            let v: u64 = g.out_adj[u][i]
+            if !visited[v] {
+                visited[v] = true
+                parent[v] = u
+                if v == t_idx {
+                    found = true
+                    break
+                }
+                queue.push(v)
+            }
+        }
+        if found { break }
+    }
+
+    if !found { return .None }
+
+    let rev: Vec<u64> = Vec.new<u64>()
+    let cur: u64 = t_idx
+    while cur != UNVISITED {
+        rev.push(cur)
+        if cur == s_idx { break }
+        cur = parent[cur]
+    }
+    let path: Vec<str> = Vec.with_capacity<str>(rev.len())
+    let k: u64 = rev.len()
+    while k > 0u64 {
+        k -= 1u64
+        path.push(g.nodes[rev[k]].id.clone())
+    }
+    .Some(path)
+}

@@ -1,0 +1,681 @@
+/// Complete Graphviz DOT lexer supporting all 4 official `ID` kinds (alphanumeric with
+/// UTF-8 non-ASCII bytes `\200-\377`, numerals, double-quoted strings with escapes and
+/// line continuation, and HTML-like `<...>` strings with tag/bracket depth guards and
+/// `<!-- ... -->` comments), C/C++/preprocessor comments, and case-insensitive keywords.
+namespace graphviz_dot
+
+/// Lexical token kinds of the Graphviz DOT language.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    // Keywords (case-insensitive)
+    KwStrict,
+    KwGraph,
+    KwDigraph,
+    KwNode,
+    KwEdge,
+    KwSubgraph,
+
+    // ID literals (all 4 official categories)
+    Ident,
+    Number,
+    Quoted,
+    Html,
+
+    // Operators and punctuation
+    Arrow,       // ->
+    DoubleDash,  // --
+    LBrace,      // {
+    RBrace,      // }
+    LBracket,    // [
+    RBracket,    // ]
+    Eq,          // =
+    Semi,        // ;
+    Comma,       // ,
+    Colon,       // :
+    Plus,        // +
+
+    // End of input
+    Eof,
+}
+
+/// A single lexical token with decoded `text` and 1-based `line`/`col` plus 0-based `byte_offset`.
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokenKind,
+    pub text: str,
+    pub line: u64,
+    pub col: u64,
+    pub byte_offset: u64,
+}
+
+@inline
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@inline
+priv fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == 95u8 || b >= 128u8
+}
+
+@inline
+priv fn is_ident_continue(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8 || b >= 128u8
+}
+
+@inline
+priv fn is_horiz_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 11u8 || b == 12u8
+}
+
+/// Case-insensitive ASCII equality against a lowercase literal `target`.
+pub fn eq_ignore_ascii_case(s: str, target_lower: str) -> bool {
+    let n: u64 = s.len()
+    if n != target_lower.len() { return false }
+    for i in 0u64..n {
+        if ascii_lower(s.byte(i)) != target_lower.byte(i) { return false }
+    }
+    true
+}
+
+/// Case-insensitive ASCII prefix check against a lowercase literal `prefix_lower`.
+pub fn starts_with_ignore_ascii_case(s: str, prefix_lower: str) -> bool {
+    let plen: u64 = prefix_lower.len()
+    if s.len() < plen { return false }
+    for i in 0u64..plen {
+        if ascii_lower(s.byte(i)) != prefix_lower.byte(i) { return false }
+    }
+    true
+}
+
+/// Return true iff `s` is one of the 6 case-insensitive Graphviz DOT keywords.
+pub fn is_dot_keyword(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 4u64 {
+        eq_ignore_ascii_case(s, "node") || eq_ignore_ascii_case(s, "edge")
+    } else if n == 5u64 {
+        eq_ignore_ascii_case(s, "graph")
+    } else if n == 6u64 {
+        eq_ignore_ascii_case(s, "strict")
+    } else if n == 7u64 {
+        eq_ignore_ascii_case(s, "digraph")
+    } else if n == 8u64 {
+        eq_ignore_ascii_case(s, "subgraph")
+    } else {
+        false
+    }
+}
+
+/// Return true iff `s` is a valid unquoted DOT alphanumeric identifier
+/// (`[a-zA-Z\200-\377_][a-zA-Z\200-\377_0-9]*`, not checking keyword exclusion).
+pub fn is_valid_dot_ident(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 { return false }
+    if !is_ident_start(s.byte(0u64)) { return false }
+    for i in 1u64..n {
+        if !is_ident_continue(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Return true iff `s` matches the official DOT numeral production
+/// `[-]?(.[0-9]+ | [0-9]+(.[0-9]*)?)`.
+pub fn is_valid_dot_number(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 { return false }
+    let i: u64 = 0u64
+    if s.byte(0u64) == 45u8 {
+        i = 1u64
+        if i >= n { return false }
+    }
+    if s.byte(i) == 46u8 {
+        i += 1u64
+        if i >= n { return false }
+        while i < n {
+            if !is_ascii_digit(s.byte(i)) { return false }
+            i += 1u64
+        }
+        return true
+    }
+    if !is_ascii_digit(s.byte(i)) { return false }
+    while i < n && is_ascii_digit(s.byte(i)) {
+        i += 1u64
+    }
+    if i < n && s.byte(i) == 46u8 {
+        i += 1u64
+        while i < n {
+            if !is_ascii_digit(s.byte(i)) { return false }
+            i += 1u64
+        }
+    }
+    i == n
+}
+
+priv fn classify_keyword(s: str) -> Option<TokenKind> {
+    let n: u64 = s.len()
+    if n == 4u64 {
+        if eq_ignore_ascii_case(s, "node") { return .Some(.KwNode) }
+        if eq_ignore_ascii_case(s, "edge") { return .Some(.KwEdge) }
+    } else if n == 5u64 {
+        if eq_ignore_ascii_case(s, "graph") { return .Some(.KwGraph) }
+    } else if n == 6u64 {
+        if eq_ignore_ascii_case(s, "strict") { return .Some(.KwStrict) }
+    } else if n == 7u64 {
+        if eq_ignore_ascii_case(s, "digraph") { return .Some(.KwDigraph) }
+    } else if n == 8u64 {
+        if eq_ignore_ascii_case(s, "subgraph") { return .Some(.KwSubgraph) }
+    }
+    .None
+}
+
+priv fn is_html_void_tag(tag_name: str) -> bool {
+    eq_ignore_ascii_case(tag_name, "br")
+        || eq_ignore_ascii_case(tag_name, "hr")
+        || eq_ignore_ascii_case(tag_name, "vr")
+        || eq_ignore_ascii_case(tag_name, "img")
+}
+
+/// Inspect the inner contents of an HTML tag (`<...>`) to classify open (+1), close (-1), or neutral (0).
+priv fn classify_html_tag_delta(src: str, start: u64, end: u64) -> i64 {
+    let i: u64 = start
+    while i < end && (is_horiz_space(src.byte(i)) || src.byte(i) == 10u8 || src.byte(i) == 13u8) {
+        i += 1u64
+    }
+    if i >= end { return 0i64 }
+    let first: u8 = src.byte(i)
+    if first == 47u8 {
+        // Closing tag `</...>`
+        return -1i64
+    }
+    if first == 33u8 || first == 63u8 {
+        // Declaration `<!...>` or processing instruction `<?...>`
+        return 0i64
+    }
+    if !is_ascii_alpha(first) {
+        return 0i64
+    }
+    let name_start: u64 = i
+    while i < end && (is_ascii_alpha(src.byte(i)) || is_ascii_digit(src.byte(i)) || src.byte(i) == 45u8 || src.byte(i) == 95u8) {
+        i += 1u64
+    }
+    let tag_name: view str = src[name_start..i]
+    if is_html_void_tag(tag_name) {
+        return 0i64
+    }
+    // Check for self-closing `/>` at end of tag (ignoring trailing whitespace).
+    let j: u64 = end
+    while j > i {
+        let prev: u8 = src.byte(j - 1u64)
+        if is_horiz_space(prev) || prev == 10u8 || prev == 13u8 {
+            j -= 1u64
+        } else {
+            break
+        }
+    }
+    if j > i && src.byte(j - 1u64) == 47u8 {
+        return 0i64
+    }
+    1i64
+}
+
+/// Internal lexer cursor over a UTF-8 DOT source string.
+priv struct LexerState {
+    src: str,
+    pos: u64,
+    line: u64,
+    col: u64,
+    at_line_start: bool,
+}
+
+priv fn LexerState.new(src: str) -> LexerState {
+    let start_pos: u64 = if src.len() >= 3u64
+        && src.byte(0u64) == 0xefu8
+        && src.byte(1u64) == 0xbbu8
+        && src.byte(2u64) == 0xbfu8
+    {
+        3u64
+    } else {
+        0u64
+    }
+    LexerState {
+        src: src.clone(),
+        pos: start_pos,
+        line: 1u64,
+        col: 1u64,
+        at_line_start: true,
+    }
+}
+
+priv fn LexerState.bump(mut st: LexerState) -> u8 {
+    let b: u8 = st.src.byte(st.pos)
+    st.pos += 1u64
+    if b == 10u8 {
+        st.line += 1u64
+        st.col = 1u64
+    } else if b != 13u8 {
+        if (b & 0xc0u8) != 0x80u8 {
+            st.col += 1u64
+        }
+    }
+    b
+}
+
+priv fn LexerState.skip_ws_and_comments(mut st: LexerState) fails { DotError } {
+    let n: u64 = st.src.len()
+    while st.pos < n {
+        let b: u8 = st.src.byte(st.pos)
+        if b == 10u8 {
+            let _ = st.bump()
+            st.at_line_start = true
+            continue
+        }
+        if b == 13u8 {
+            let _ = st.bump()
+            st.at_line_start = true
+            continue
+        }
+        if is_horiz_space(b) {
+            let _ = st.bump()
+            continue
+        }
+        // Preprocessor line comment `# ...` at start of line
+        if b == 35u8 && st.at_line_start {
+            while st.pos < n && st.src.byte(st.pos) != 10u8 {
+                let _ = st.bump()
+            }
+            continue
+        }
+        // C++ line comment `// ...`
+        if b == 47u8 && st.pos + 1u64 < n && st.src.byte(st.pos + 1u64) == 47u8 {
+            let _ = st.bump()
+            let _ = st.bump()
+            while st.pos < n && st.src.byte(st.pos) != 10u8 {
+                let _ = st.bump()
+            }
+            continue
+        }
+        // C block comment `/* ... */`
+        if b == 47u8 && st.pos + 1u64 < n && st.src.byte(st.pos + 1u64) == 42u8 {
+            let c_line: u64 = st.line
+            let c_col: u64 = st.col
+            let c_off: u64 = st.pos
+            let _ = st.bump()
+            let _ = st.bump()
+            let closed: bool = false
+            while st.pos < n {
+                if st.src.byte(st.pos) == 42u8 && st.pos + 1u64 < n && st.src.byte(st.pos + 1u64) == 47u8 {
+                    let _ = st.bump()
+                    let _ = st.bump()
+                    closed = true
+                    break
+                }
+                let _ = st.bump()
+            }
+            if !closed {
+                fail dot_error_pos(.UnterminatedComment, "unterminated block comment", c_line, c_col, c_off)
+            }
+            st.at_line_start = false
+            continue
+        }
+        break
+    }
+}
+
+priv fn LexerState.lex_quoted(mut st: LexerState, start_line: u64, start_col: u64, start_off: u64) -> Token fails { DotError } {
+    let n: u64 = st.src.len()
+    // Consume opening '"'
+    let _ = st.bump()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while st.pos < n {
+        let b: u8 = st.bump()
+        if b == 34u8 {
+            let decoded: str = out.to_str() ?? ""
+            return Token {
+                kind: .Quoted,
+                text: decoded,
+                line: start_line,
+                col: start_col,
+                byte_offset: start_off,
+            }
+        }
+        if b == 92u8 {
+            if st.pos >= n {
+                fail dot_error_pos(.UnterminatedString, "unterminated escape in double-quoted string", start_line, start_col, start_off)
+            }
+            let esc: u8 = st.bump()
+            if esc == 34u8 {
+                // \" -> "
+                out.push_byte(34u8)
+            } else if esc == 92u8 {
+                // \\ -> \
+                out.push_byte(92u8)
+            } else if esc == 10u8 {
+                // \<LF> line continuation (stripped)
+            } else if esc == 13u8 {
+                // \<CR><LF> or \<CR> line continuation (stripped)
+                if st.pos < n && st.src.byte(st.pos) == 10u8 {
+                    let _ = st.bump()
+                }
+            } else {
+                // Preserve other Graphviz escapes (\n, \l, \r, \N, \G, etc.) literally
+                out.push_byte(92u8)
+                out.push_byte(esc)
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    fail dot_error_pos(.UnterminatedString, "unterminated double-quoted string", start_line, start_col, start_off)
+}
+
+priv fn LexerState.lex_html(mut st: LexerState, start_line: u64, start_col: u64, start_off: u64) -> Token fails { DotError } {
+    let n: u64 = st.src.len()
+    // Consume opening '<'
+    let _ = st.bump()
+    let body_start: u64 = st.pos
+    let angle_depth: u64 = 1u64
+    let tag_depth: u64 = 0u64
+    let tag_inner_start: u64 = st.pos
+
+    while st.pos < n {
+        // HTML comments `<!-- ... -->` at element-content level (`angle_depth == 1`)
+        if angle_depth == 1u64
+            && st.pos + 3u64 < n
+            && st.src.byte(st.pos) == 60u8
+            && st.src.byte(st.pos + 1u64) == 33u8
+            && st.src.byte(st.pos + 2u64) == 45u8
+            && st.src.byte(st.pos + 3u64) == 45u8
+        {
+            let cm_line: u64 = st.line
+            let cm_col: u64 = st.col
+            let cm_off: u64 = st.pos
+            let _ = st.bump()
+            let _ = st.bump()
+            let _ = st.bump()
+            let _ = st.bump()
+            let closed: bool = false
+            while st.pos + 2u64 < n {
+                if st.src.byte(st.pos) == 45u8
+                    && st.src.byte(st.pos + 1u64) == 45u8
+                    && st.src.byte(st.pos + 2u64) == 62u8
+                {
+                    let _ = st.bump()
+                    let _ = st.bump()
+                    let _ = st.bump()
+                    closed = true
+                    break
+                }
+                let _ = st.bump()
+            }
+            if !closed {
+                fail dot_error_pos(.UnterminatedHtmlComment, "unterminated HTML comment inside HTML string", cm_line, cm_col, cm_off)
+            }
+            continue
+        }
+
+        let b: u8 = st.src.byte(st.pos)
+
+        // Quoted attribute values inside an HTML tag (`angle_depth >= 2`)
+        if angle_depth >= 2u64 && (b == 34u8 || b == 39u8) {
+            let quote: u8 = st.bump()
+            let closed_q: bool = false
+            while st.pos < n {
+                let qb: u8 = st.bump()
+                if qb == quote {
+                    closed_q = true
+                    break
+                }
+            }
+            if !closed_q {
+                fail dot_error_pos(.UnterminatedHtml, "unterminated attribute quote inside HTML string", start_line, start_col, start_off)
+            }
+            continue
+        }
+
+        if b == 60u8 {
+            let op_line: u64 = st.line
+            let op_col: u64 = st.col
+            let op_off: u64 = st.pos
+            let _ = st.bump()
+            if angle_depth == 1u64 {
+                tag_inner_start = st.pos
+            }
+            angle_depth += 1u64
+            if angle_depth > MAX_DEPTH {
+                fail dot_error_pos(.DepthLimitExceeded, "HTML string angle-bracket nesting exceeded max depth (64)", op_line, op_col, op_off)
+            }
+            continue
+        }
+
+        if b == 62u8 {
+            if angle_depth == 1u64 {
+                let body_end: u64 = st.pos
+                let _ = st.bump()
+                return Token {
+                    kind: .Html,
+                    text: st.src[body_start..body_end].clone(),
+                    line: start_line,
+                    col: start_col,
+                    byte_offset: start_off,
+                }
+            }
+            let cl_line: u64 = st.line
+            let cl_col: u64 = st.col
+            let cl_off: u64 = st.pos
+            if angle_depth == 2u64 {
+                let delta: i64 = classify_html_tag_delta(st.src, tag_inner_start, st.pos)
+                if delta > 0i64 {
+                    tag_depth += 1u64
+                    if tag_depth > MAX_DEPTH {
+                        fail dot_error_pos(.DepthLimitExceeded, "HTML tag nesting exceeded max depth (64)", cl_line, cl_col, cl_off)
+                    }
+                } else if delta < 0i64 && tag_depth > 0u64 {
+                    tag_depth -= 1u64
+                }
+            }
+            angle_depth -= 1u64
+            let _ = st.bump()
+            continue
+        }
+
+        let _ = st.bump()
+    }
+
+    fail dot_error_pos(.UnterminatedHtml, "unterminated HTML-like string '<...>'", start_line, start_col, start_off)
+}
+
+priv fn LexerState.lex_number(mut st: LexerState, start_line: u64, start_col: u64, start_off: u64) -> Token {
+    let n: u64 = st.src.len()
+    let start: u64 = st.pos
+    if st.pos < n && st.src.byte(st.pos) == 45u8 {
+        let _ = st.bump()
+    }
+    if st.pos < n && st.src.byte(st.pos) == 46u8 {
+        let _ = st.bump()
+        while st.pos < n && is_ascii_digit(st.src.byte(st.pos)) {
+            let _ = st.bump()
+        }
+    } else {
+        while st.pos < n && is_ascii_digit(st.src.byte(st.pos)) {
+            let _ = st.bump()
+        }
+        if st.pos < n && st.src.byte(st.pos) == 46u8 {
+            let _ = st.bump()
+            while st.pos < n && is_ascii_digit(st.src.byte(st.pos)) {
+                let _ = st.bump()
+            }
+        }
+    }
+    Token {
+        kind: .Number,
+        text: st.src[start..st.pos].clone(),
+        line: start_line,
+        col: start_col,
+        byte_offset: start_off,
+    }
+}
+
+priv fn LexerState.lex_ident(mut st: LexerState, start_line: u64, start_col: u64, start_off: u64) -> Token {
+    let n: u64 = st.src.len()
+    let start: u64 = st.pos
+    let _ = st.bump()
+    while st.pos < n && is_ident_continue(st.src.byte(st.pos)) {
+        let _ = st.bump()
+    }
+    let slice: view str = st.src[start..st.pos]
+    let kind: TokenKind = classify_keyword(slice) ?? .Ident
+    Token {
+        kind,
+        text: slice.to_owned(),
+        line: start_line,
+        col: start_col,
+        byte_offset: start_off,
+    }
+}
+
+/// Tokenize a Graphviz DOT source string into a `Vec<Token>` ending with `TokenKind.Eof`.
+pub fn tokenize(src: str) -> Vec<Token> fails { DotError } {
+    let st: LexerState = LexerState.new(src)
+    let n: u64 = st.src.len()
+    let tokens: Vec<Token> = Vec.new<Token>()
+
+    while true {
+        st.skip_ws_and_comments()?
+        if st.pos >= n {
+            tokens.push(Token {
+                kind: .Eof,
+                text: "",
+                line: st.line,
+                col: st.col,
+                byte_offset: st.pos,
+            })
+            break
+        }
+
+        let start_line: u64 = st.line
+        let start_col: u64 = st.col
+        let start_off: u64 = st.pos
+        st.at_line_start = false
+        let b: u8 = st.src.byte(st.pos)
+
+        // Single-character punctuation
+        if b == 123u8 {
+            let _ = st.bump()
+            tokens.push(Token { kind: .LBrace, text: "{", line: start_line, col: start_col, byte_offset: start_off })
+            continue
+        }
+        if b == 125u8 {
+            let _ = st.bump()
+            tokens.push(Token { kind: .RBrace, text: "}", line: start_line, col: start_col, byte_offset: start_off })
+            continue
+        }
+        if b == 91u8 {
+            let _ = st.bump()
+            tokens.push(Token { kind: .LBracket, text: "[", line: start_line, col: start_col, byte_offset: start_off })
+            continue
+        }
+        if b == 93u8 {
+            let _ = st.bump()
+            tokens.push(Token { kind: .RBracket, text: "]", line: start_line, col: start_col, byte_offset: start_off })
+            continue
+        }
+        if b == 61u8 {
+            let _ = st.bump()
+            tokens.push(Token { kind: .Eq, text: "=", line: start_line, col: start_col, byte_offset: start_off })
+            continue
+        }
+        if b == 59u8 {
+            let _ = st.bump()
+            tokens.push(Token { kind: .Semi, text: ";", line: start_line, col: start_col, byte_offset: start_off })
+            continue
+        }
+        if b == 44u8 {
+            let _ = st.bump()
+            tokens.push(Token { kind: .Comma, text: ",", line: start_line, col: start_col, byte_offset: start_off })
+            continue
+        }
+        if b == 58u8 {
+            let _ = st.bump()
+            tokens.push(Token { kind: .Colon, text: ":", line: start_line, col: start_col, byte_offset: start_off })
+            continue
+        }
+        if b == 43u8 {
+            let _ = st.bump()
+            tokens.push(Token { kind: .Plus, text: "+", line: start_line, col: start_col, byte_offset: start_off })
+            continue
+        }
+
+        // Edge operators (`->`, `--`) or negative numeral (`-123`, `-.5`)
+        if b == 45u8 {
+            if st.pos + 1u64 < n {
+                let b1: u8 = st.src.byte(st.pos + 1u64)
+                if b1 == 62u8 {
+                    let _ = st.bump()
+                    let _ = st.bump()
+                    tokens.push(Token { kind: .Arrow, text: "->", line: start_line, col: start_col, byte_offset: start_off })
+                    continue
+                }
+                if b1 == 45u8 {
+                    let _ = st.bump()
+                    let _ = st.bump()
+                    tokens.push(Token { kind: .DoubleDash, text: "--", line: start_line, col: start_col, byte_offset: start_off })
+                    continue
+                }
+                if is_ascii_digit(b1)
+                    || (b1 == 46u8 && st.pos + 2u64 < n && is_ascii_digit(st.src.byte(st.pos + 2u64)))
+                {
+                    tokens.push(st.lex_number(start_line, start_col, start_off))
+                    continue
+                }
+            }
+            fail dot_error_pos(.UnexpectedChar, "unexpected '-'", start_line, start_col, start_off)
+        }
+
+        // Leading-dot numeral (`.5`)
+        if b == 46u8 {
+            if st.pos + 1u64 < n && is_ascii_digit(st.src.byte(st.pos + 1u64)) {
+                tokens.push(st.lex_number(start_line, start_col, start_off))
+                continue
+            }
+            fail dot_error_pos(.UnexpectedChar, "unexpected '.'", start_line, start_col, start_off)
+        }
+
+        // Positive numeral
+        if is_ascii_digit(b) {
+            tokens.push(st.lex_number(start_line, start_col, start_off))
+            continue
+        }
+
+        // Double-quoted string
+        if b == 34u8 {
+            tokens.push(st.lex_quoted(start_line, start_col, start_off)?)
+            continue
+        }
+
+        // HTML-like string `<...>`
+        if b == 60u8 {
+            tokens.push(st.lex_html(start_line, start_col, start_off)?)
+            continue
+        }
+
+        // Alphanumeric identifier or keyword (including UTF-8 non-ASCII `\200-\377`)
+        if is_ident_start(b) {
+            tokens.push(st.lex_ident(start_line, start_col, start_off))
+            continue
+        }
+
+        fail dot_error_pos(.UnexpectedChar, "unexpected byte 0x${b}", start_line, start_col, start_off)
+    }
+
+    tokens
+}

@@ -1,0 +1,110 @@
+/// Tests for canonical DOT formatting (`format_dot`, `format_dot_with_indent`), minimal quoting,
+/// AST-equivalent round-trip, Mermaid flowchart export (`to_mermaid`), and RFC 8259 JSON export
+/// (`to_json`, `resolved_to_json`) verified through `std.json.decode`.
+namespace graphviz_dot
+
+test "format_dot: minimal safe quoting, HTML preservation, escapes, and custom indentation" {
+    let src: str = "strict digraph \"graph\" {\n  rankdir = \"LR\";\n  \"node\" [label=\"hello \\\"world\\\"\\nline2\\\\\", html=<<b>Bold</b>>, empty=\"\", spaced=\"a b\", num=\"42\"];\n  a:\"ne\" -> b:f0:sw [style=\"dashed\"];\n}"
+    let g1: DotGraph = parse(src)?
+    let out: str = format_dot(g1)
+
+    // Keywords & special strings stay quoted; safe bare identifiers and numbers are minimally unquoted
+    assert out.contains("strict digraph \"graph\" {")
+    assert out.contains("  rankdir = LR;")
+    assert out.contains("\"node\" [")
+    assert out.contains("html=<<b>Bold</b>>")
+    assert out.contains("empty=\"\"")
+    assert out.contains("spaced=\"a b\"")
+    assert out.contains("num=42")
+    assert out.contains("a:\"ne\" -> b:f0:sw [style=dashed];")
+
+    // Exact round-trip AST equivalence + idempotence
+    let g2: DotGraph = parse(out)?
+    assert DotGraph.semantic_eq(g1, g2)
+    let out2: str = format_dot(g2)
+    assert out == out2
+    assert parse(out2)? == g2
+
+    // Custom indentation (4 spaces and tab)
+    let out_tab: str = format_dot_with_indent(g1, "\t")
+    assert out_tab.contains("\trankdir = LR;")
+    assert DotGraph.semantic_eq(g1, parse(out_tab)?)
+}
+
+test "format_dot: round-trip on complex cluster, subgraph edge chains, UTF-8, and undirected graphs" {
+    let complex: str = "digraph Complex {\n  node [shape=record];\n  subgraph cluster_0 {\n    label=\"Cluster Zero\";\n    nó -> { p1; p2:f1:ne } -> fim [color=red];\n  }\n  {\n    rank = same;\n    p1;\n    p2;\n  }\n}"
+    let g1: DotGraph = parse(complex)?
+    let formatted: str = format_dot(g1)
+    let g2: DotGraph = parse(formatted)?
+    assert DotGraph.semantic_eq(g1, g2)
+    assert format_dot(g2) == formatted
+
+    let undir: str = "graph U {\n  a -- b -- c [weight=2.5];\n}"
+    let u1: DotGraph = parse(undir)?
+    let uf: str = format_dot(u1)
+    assert uf.contains("a -- b -- c [weight=2.5];")
+    assert DotGraph.semantic_eq(u1, parse(uf)?)
+}
+
+test "to_mermaid: rankdir, subgraphs, node shapes, labels, edge styles, and keyword sanitization" {
+    let src: str = "digraph Arch {\n  rankdir=LR;\n  subgraph cluster_api {\n    label=\"API Layer\";\n    gw [label=\"Gateway\\nEdge\", shape=box];\n    auth [label=\"Check?\", shape=diamond];\n  }\n  db [label=\"Postgres\", shape=cylinder];\n  end [label=\"Finish\", shape=doublecircle];\n  gw -> auth [label=\"verify\"];\n  auth -> db [label=\"query\", style=dashed];\n  auth -> end [label=\"reject\", style=bold];\n}"
+    let g: DotGraph = parse(src)?
+    let mmd: str = to_mermaid(g)
+
+    assert mmd.starts_with("flowchart LR\n")
+    assert mmd.contains("subgraph cluster_api[\"API Layer\"]")
+    assert mmd.contains("gw[\"Gateway<br/>Edge\"]")
+    assert mmd.contains("auth{\"Check?\"}")
+    assert mmd.contains("db[(\"Postgres\")]")
+    // Mermaid keyword `end` is sanitized to `n_end` so it does not close the subgraph/block
+    assert mmd.contains("n_end((\"Finish\"))")
+    assert mmd.contains("gw -->|\"verify\"| auth")
+    assert mmd.contains("auth -. \"query\" .-> db")
+    assert mmd.contains("auth == \"reject\" ==> n_end")
+
+    // Undirected graph styles + special edge directions & invisible edges
+    let ug: DotGraph = parse("graph Net { rankdir=BT; a -- b [style=dotted]; b -- c [style=bold]; }")?
+    let ummd: str = to_mermaid(ug)
+    assert ummd.starts_with("flowchart BT\n")
+    assert ummd.contains("a -.- b")
+    assert ummd.contains("b === c")
+
+    let dir_special: DotGraph = parse("digraph D { rankdir=RL; a -> b [dir=both]; b -> c [dir=none]; c -> d [style=invis]; }")?
+    let dmmd: str = to_mermaid(dir_special)
+    assert dmmd.starts_with("flowchart RL\n")
+    assert dmmd.contains("a <--> b")
+    assert dmmd.contains("b --- c")
+    assert dmmd.contains("c ~~~ d")
+}
+
+test "to_mermaid: avoids ID collision when subgraph and node share the same name" {
+    let g: DotGraph = parse("digraph { subgraph foo { label=\"Box\"; foo -> bar; } }")?
+    let mmd: str = to_mermaid(g)
+    assert mmd.contains("subgraph foo_2[\"Box\"]")
+    assert mmd.contains("foo --> bar")
+}
+
+test "to_json and resolved_to_json: valid RFC 8259 JSON decoded via std.json.decode" {
+    let src: str = "strict digraph Demo {\n  rankdir=LR;\n  subgraph cluster_0 {\n    label=\"C0\";\n    a:p1:ne -> b:sw [label=\"edge1\"];\n  }\n}"
+    let g: DotGraph = parse(src)?
+    let ast_json: str = to_json(g)
+    let ast_val: std.json.Value = std.json.decode<std.json.Value>(ast_json)?
+    assert ast_val.is_object()
+    let ast_strict: std.json.Value = ast_val.get("strict")?
+    assert ast_strict.as_bool() == .Some(true)
+    let ast_dir: std.json.Value = ast_val.get("directed")?
+    assert ast_dir.as_bool() == .Some(true)
+    let ast_stmts: std.json.Value = ast_val.get("stmts")?
+    assert ast_stmts.len() == 2u64
+
+    let resolved: ResolvedGraph = ResolvedGraph.from_dot(g)
+    let res_json: str = resolved_to_json(resolved)
+    let res_val: std.json.Value = std.json.decode<std.json.Value>(res_json)?
+    assert res_val.is_object()
+    let res_nodes: std.json.Value = res_val.get("nodes")?
+    assert res_nodes.len() == 2u64
+    let res_edges: std.json.Value = res_val.get("edges")?
+    assert res_edges.len() == 1u64
+    let res_clusters: std.json.Value = res_val.get("clusters")?
+    assert res_clusters.len() == 1u64
+}

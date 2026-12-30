@@ -1,0 +1,298 @@
+/// Abstract Syntax Tree (AST) for the official Graphviz DOT Language Specification.
+namespace graphviz_dot
+
+/// Lexical category of a DOT `ID` token.
+@derive(Copy, Eq, Show)
+pub enum IdKind {
+    /// Alphanumeric identifier (`[a-zA-Z\200-\377_][a-zA-Z\200-\377_0-9]*`).
+    Ident,
+    /// Numeric literal (`[-]?(.[0-9]+ | [0-9]+(.[0-9]*)?)`).
+    Number,
+    /// Double-quoted string (`"..."`, including `"a" + "b"` concatenations).
+    Quoted,
+    /// HTML-like string (`<...>`), with outer angle-bracket delimiters stripped.
+    Html,
+}
+
+/// A Graphviz DOT `ID` carrying its lexical `kind` and decoded `value`.
+@derive(Eq, Show)
+pub struct Id {
+    pub kind: IdKind,
+    pub value: str,
+}
+
+/// Construct an alphanumeric `Id`.
+pub fn Id.ident(value: str) -> Id {
+    Id { kind: .Ident, value: value.clone() }
+}
+
+/// Construct a numeric `Id`.
+pub fn Id.number(value: str) -> Id {
+    Id { kind: .Number, value: value.clone() }
+}
+
+/// Construct a double-quoted `Id`.
+pub fn Id.quoted(value: str) -> Id {
+    Id { kind: .Quoted, value: value.clone() }
+}
+
+/// Construct an HTML-like `Id` (inner HTML content without outer `<` and `>`).
+pub fn Id.html(value: str) -> Id {
+    Id { kind: .Html, value: value.clone() }
+}
+
+/// Borrow the underlying string value of an `Id`.
+pub fn Id.as_str(id: Id) -> view str {
+    id.value
+}
+
+/// True iff this `Id` is an HTML-like string (`<...>`).
+pub fn Id.is_html(id: Id) -> bool {
+    id.kind == .Html
+}
+
+/// Semantic DOT equality: HTML strings equal only HTML strings with equal content;
+/// non-HTML IDs (`Ident`, `Number`, `Quoted`) are compared by decoded string value per DOT spec.
+pub fn Id.semantic_eq(a: Id, b: Id) -> bool {
+    a.is_html() == b.is_html() && a.value == b.value
+}
+
+/// Return the canonical lowercase string label of an `IdKind`.
+pub fn IdKind.as_str(k: IdKind) -> str {
+    match k {
+        .Ident => "ident",
+        .Number => "number",
+        .Quoted => "quoted",
+        .Html => "html",
+    }
+}
+
+/// Graphviz DOT compass point (`n | ne | e | se | s | sw | w | nw | c | _`).
+@derive(Copy, Eq, Show)
+pub enum CompassPt {
+    N,
+    NE,
+    E,
+    SE,
+    S,
+    SW,
+    W,
+    NW,
+    C,
+    /// The `_` (default/center-automatic) compass point.
+    Underscore,
+}
+
+/// Parse a lowercase Graphviz DOT compass point name.
+pub fn CompassPt.from_str(s: str) -> Option<CompassPt> {
+    if s == "n" { return .Some(.N) }
+    if s == "ne" { return .Some(.NE) }
+    if s == "e" { return .Some(.E) }
+    if s == "se" { return .Some(.SE) }
+    if s == "s" { return .Some(.S) }
+    if s == "sw" { return .Some(.SW) }
+    if s == "w" { return .Some(.W) }
+    if s == "nw" { return .Some(.NW) }
+    if s == "c" { return .Some(.C) }
+    if s == "_" { return .Some(.Underscore) }
+    .None
+}
+
+/// Return the official DOT lowercase string representation of a `CompassPt`.
+pub fn CompassPt.as_str(c: CompassPt) -> str {
+    match c {
+        .N => "n",
+        .NE => "ne",
+        .E => "e",
+        .SE => "se",
+        .S => "s",
+        .SW => "sw",
+        .W => "w",
+        .NW => "nw",
+        .C => "c",
+        .Underscore => "_",
+    }
+}
+
+/// Optional port attachment on a `NodeId` (`:port_id`, `:compass_pt`, or `:port_id:compass_pt`).
+@derive(Eq, Show)
+pub struct Port {
+    pub id: Option<Id>,
+    pub compass: Option<CompassPt>,
+}
+
+/// Semantic equality between two `Port` values.
+pub fn Port.semantic_eq(a: Port, b: Port) -> bool {
+    let id_ok: bool = match (a.id, b.id) {
+        (.Some(ai), .Some(bi)) => Id.semantic_eq(ai, bi),
+        (.None, .None) => true,
+        _ => false,
+    }
+    id_ok && a.compass == b.compass
+}
+
+/// Node identifier with optional port specification (`ID [ port ]`).
+@derive(Eq, Show)
+pub struct NodeId {
+    pub id: Id,
+    pub port: Option<Port>,
+}
+
+/// Construct a plain `NodeId` without a port.
+pub fn NodeId.simple(id: Id) -> NodeId {
+    NodeId { id: id.clone(), port: .None }
+}
+
+/// Semantic equality between two `NodeId` values.
+pub fn NodeId.semantic_eq(a: NodeId, b: NodeId) -> bool {
+    if !Id.semantic_eq(a.id, b.id) { return false }
+    match (a.port, b.port) {
+        (.Some(ap), .Some(bp)) => Port.semantic_eq(ap, bp),
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+/// A single `key = value` attribute pair.
+@derive(Eq, Show)
+pub struct Attr {
+    pub key: Id,
+    pub value: Id,
+}
+
+/// Construct an `Attr` from two `Id`s.
+pub fn Attr.new(key: Id, value: Id) -> Attr {
+    Attr { key: key.clone(), value: value.clone() }
+}
+
+/// Semantic equality between two `Attr` pairs.
+pub fn Attr.semantic_eq(a: Attr, b: Attr) -> bool {
+    Id.semantic_eq(a.key, b.key) && Id.semantic_eq(a.value, b.value)
+}
+
+/// Target of an attribute statement (`graph [...]`, `node [...]`, or `edge [...]`).
+@derive(Copy, Eq, Show)
+pub enum AttrTarget {
+    Graph,
+    Node,
+    Edge,
+}
+
+/// Lowercase keyword representation of an `AttrTarget`.
+pub fn AttrTarget.as_str(t: AttrTarget) -> str {
+    match t {
+        .Graph => "graph",
+        .Node => "node",
+        .Edge => "edge",
+    }
+}
+
+/// Subgraph (`[ subgraph [ ID ] ] '{' stmt_list '}'`).
+@derive(Eq, Show)
+pub struct Subgraph {
+    pub id: Option<Id>,
+    pub stmts: Vec<Stmt>,
+}
+
+/// Endpoint of an edge statement (`node_id | subgraph`).
+@derive(Eq, Show)
+pub enum EdgeEndpoint {
+    Node(NodeId),
+    Subgraph(Subgraph),
+}
+
+/// A single DOT statement inside a graph or subgraph `stmt_list`.
+@derive(Eq, Show)
+pub enum Stmt {
+    /// Node declaration statement (`node_id [ attr_list ]`).
+    NodeStmt { pub node_id: NodeId, pub attrs: Vec<Attr> },
+    /// Edge statement (`endpoint (edgeop endpoint)+ [ attr_list ]`).
+    EdgeStmt { pub lhs: EdgeEndpoint, pub rhs: Vec<EdgeEndpoint>, pub attrs: Vec<Attr> },
+    /// Default attribute statement (`(graph | node | edge) attr_list`).
+    AttrStmt { pub target: AttrTarget, pub attrs: Vec<Attr> },
+    /// Top-level or subgraph-level attribute assignment (`ID = ID`).
+    GraphAttr(Attr),
+    /// Standalone subgraph block (`[ subgraph [ ID ] ] { stmt_list }`).
+    Subgraph(Subgraph),
+}
+
+/// Root AST node for a single DOT graph (`[ strict ] (graph | digraph) [ ID ] '{' stmt_list '}'`).
+@derive(Eq, Show)
+pub struct DotGraph {
+    pub strict: bool,
+    pub directed: bool,
+    pub id: Option<Id>,
+    pub stmts: Vec<Stmt>,
+}
+
+/// Semantic equality for two `Attr` lists.
+pub fn attrs_semantic_eq(a: Vec<Attr>, b: Vec<Attr>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if !Attr.semantic_eq(a[i], b[i]) { return false }
+    }
+    true
+}
+
+/// Semantic equality for two optional `Id`s.
+pub fn opt_id_semantic_eq(a: Option<Id>, b: Option<Id>) -> bool {
+    match (a, b) {
+        (.Some(ai), .Some(bi)) => Id.semantic_eq(ai, bi),
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+/// Semantic equality for two `Subgraph`s.
+pub fn Subgraph.semantic_eq(a: Subgraph, b: Subgraph) -> bool {
+    if !opt_id_semantic_eq(a.id, b.id) { return false }
+    stmts_semantic_eq(a.stmts, b.stmts)
+}
+
+/// Semantic equality for two `EdgeEndpoint`s.
+pub fn EdgeEndpoint.semantic_eq(a: EdgeEndpoint, b: EdgeEndpoint) -> bool {
+    match (a, b) {
+        (.Node(an), .Node(bn)) => NodeId.semantic_eq(an, bn),
+        (.Subgraph(asg), .Subgraph(bsg)) => Subgraph.semantic_eq(asg, bsg),
+        _ => false,
+    }
+}
+
+/// Semantic equality for two `Stmt`s.
+pub fn Stmt.semantic_eq(a: Stmt, b: Stmt) -> bool {
+    match (a, b) {
+        (.NodeStmt { node_id: an, attrs: aa }, .NodeStmt { node_id: bn, attrs: ba }) => {
+            NodeId.semantic_eq(an, bn) && attrs_semantic_eq(aa, ba)
+        }
+        (.EdgeStmt { lhs: al, rhs: ar, attrs: aa }, .EdgeStmt { lhs: bl, rhs: br, attrs: ba }) => {
+            if !EdgeEndpoint.semantic_eq(al, bl) { return false }
+            if ar.len() != br.len() { return false }
+            for i in 0u64..ar.len() {
+                if !EdgeEndpoint.semantic_eq(ar[i], br[i]) { return false }
+            }
+            attrs_semantic_eq(aa, ba)
+        }
+        (.AttrStmt { target: at, attrs: aa }, .AttrStmt { target: bt, attrs: ba }) => {
+            at == bt && attrs_semantic_eq(aa, ba)
+        }
+        (.GraphAttr(aa), .GraphAttr(ba)) => Attr.semantic_eq(aa, ba),
+        (.Subgraph(asg), .Subgraph(bsg)) => Subgraph.semantic_eq(asg, bsg),
+        _ => false,
+    }
+}
+
+/// Semantic equality for two `Stmt` lists.
+pub fn stmts_semantic_eq(a: Vec<Stmt>, b: Vec<Stmt>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if !Stmt.semantic_eq(a[i], b[i]) { return false }
+    }
+    true
+}
+
+/// Semantic DOT AST equivalence between two `DotGraph` values (comparing IDs per DOT semantics).
+pub fn DotGraph.semantic_eq(a: DotGraph, b: DotGraph) -> bool {
+    if a.strict != b.strict || a.directed != b.directed { return false }
+    if !opt_id_semantic_eq(a.id, b.id) { return false }
+    stmts_semantic_eq(a.stmts, b.stmts)
+}

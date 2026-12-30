@@ -1,0 +1,348 @@
+/// Comprehensive lexer and parser tests for the official Graphviz DOT Language Specification:
+/// all 4 ID types (alphanumeric + UTF-8 non-ASCII, numerals, double-quoted with escapes/concat,
+/// HTML-like strings with tag depth & comments), comments, case-insensitive keywords, ports &
+/// compass points, edge chains & subgraph endpoints, strict edge-op checks, `parse_many`,
+/// real Graphviz gallery graphs, and exact `DotError` diagnostics.
+namespace graphviz_dot
+
+test "lexer: all 4 official ID types, UTF-8 non-ASCII, numerals, escapes, and HTML strings" {
+    let src: str = "digraph G { nó_1 -> αβγ; 日本語 -> _under9; a [x=-.5, y=.25, z=10., w=-3.14, lbl=\"a\\\"b\\\\c\\n\" + \"d\", html=<<table><tr><td>ok</td></tr></table>>]; }"
+    let g: DotGraph = parse(src)?
+    assert g.directed
+    assert !g.strict
+    assert g.id == .Some(Id.ident("G"))
+    assert g.stmts.len() == 3u64
+
+    // Check UTF-8 identifiers
+    match g.stmts[0u64] {
+        .EdgeStmt { lhs, rhs, .. } => {
+            assert lhs == .Node(NodeId.simple(Id.ident("nó_1")))
+            assert rhs.len() == 1u64
+            assert rhs[0u64] == .Node(NodeId.simple(Id.ident("αβγ")))
+        }
+        _ => assert false,
+    }
+    match g.stmts[1u64] {
+        .EdgeStmt { lhs, rhs, .. } => {
+            assert lhs == .Node(NodeId.simple(Id.ident("日本語")))
+            assert rhs[0u64] == .Node(NodeId.simple(Id.ident("_under9")))
+        }
+        _ => assert false,
+    }
+
+    // Check numerals, escaped/concatenated quoted string, and HTML string
+    match g.stmts[2u64] {
+        .NodeStmt { node_id, attrs } => {
+            assert node_id.id == Id.ident("a")
+            assert attrs.len() == 6u64
+            assert attrs[0u64].value == Id.number("-.5")
+            assert attrs[1u64].value == Id.number(".25")
+            assert attrs[2u64].value == Id.number("10.")
+            assert attrs[3u64].value == Id.number("-3.14")
+            assert attrs[4u64].value == Id.quoted("a\"b\\c\\nd")
+            assert attrs[5u64].value == Id.html("<table><tr><td>ok</td></tr></table>")
+        }
+        _ => assert false,
+    }
+}
+
+test "lexer: string concatenation across comments and escaped newline line continuation" {
+    let src: str = "digraph { a [label=\"hello \\\nworld\" + /* mid */ \"! \\\r\nend\"]; }"
+    let g: DotGraph = parse(src)?
+    match g.stmts[0u64] {
+        .NodeStmt { attrs, .. } => {
+            assert attrs.len() == 1u64
+            assert attrs[0u64].value == Id.quoted("hello world! end")
+        }
+        _ => assert false,
+    }
+}
+
+test "lexer: C, C++, preprocessor comments, UTF-8 BOM, and case-insensitive keywords" {
+    let src: str = "\u{FEFF}# 1 \"generated.dot\"\n  # indented preprocessor directive\n// C++ line comment\n/* multi-line\n   C block comment */\nSTRICT DIGRAPH \"My Graph\" {\n  NODE [shape=box];\n  EDGE [color=blue];\n  GRAPH [rankdir=LR];\n  SubGraph cluster_0 { a -> b }\n}"
+    let g: DotGraph = parse(src)?
+    assert g.strict
+    assert g.directed
+    assert g.id == .Some(Id.quoted("My Graph"))
+    assert g.stmts.len() == 4u64
+    assert g.stmts[0u64] is .AttrStmt { target: .Node, .. }
+    assert g.stmts[1u64] is .AttrStmt { target: .Edge, .. }
+    assert g.stmts[2u64] is .AttrStmt { target: .Graph, .. }
+    assert g.stmts[3u64] is .Subgraph(_)
+}
+
+test "lexer: HTML-like strings with nested tables, quoted attributes containing >/<, apostrophes, and comments" {
+    let src: str = "digraph HTML {\n  n1 [label=<\n    <!-- outer comment with > and <bad> -->\n    <TABLE BORDER=\"0\" CELLBORDER=\"1\" CELLSPACING=\"0\" TITLE=\"a > b\">\n      <TR><TD PORT=\"f0\" TITLE='x < y'>don't break<BR/>line2<br>line3</TD>\n          <TD><TABLE><TR><TD>nested <!-- > --></TD></TR></TABLE></TD></TR>\n    </TABLE>\n  >];\n  empty [label=<>];\n}"
+    let g: DotGraph = parse(src)?
+    assert g.stmts.len() == 2u64
+    match g.stmts[0u64] {
+        .NodeStmt { attrs, .. } => {
+            assert attrs[0u64].value.kind == .Html
+            assert attrs[0u64].value.value.contains("don't break")
+            assert attrs[0u64].value.value.contains("TITLE=\"a > b\"")
+            assert attrs[0u64].value.value.contains("nested <!-- > -->")
+        }
+        _ => assert false,
+    }
+    match g.stmts[1u64] {
+        .NodeStmt { attrs, .. } => {
+            assert attrs[0u64].value == Id.html("")
+        }
+        _ => assert false,
+    }
+}
+
+test "lexer: HTML nesting depth guard allows 64 and rejects 65" {
+    let ok_html: std.bytes.Bytes = std.bytes.Bytes.new()
+    ok_html.push_str("digraph { a [label=<")
+    for _ in 0u64..64u64 { ok_html.push_str("<table>") }
+    ok_html.push_str("x")
+    for _ in 0u64..64u64 { ok_html.push_str("</table>") }
+    ok_html.push_str(">]; }")
+    let ok_src: str = ok_html.to_str()?
+    let g_ok: DotGraph = parse(ok_src)?
+    assert g_ok.stmts.len() == 1u64
+
+    let deep_html: std.bytes.Bytes = std.bytes.Bytes.new()
+    deep_html.push_str("digraph { a [label=<")
+    for _ in 0u64..65u64 { deep_html.push_str("<table>") }
+    deep_html.push_str("x")
+    for _ in 0u64..65u64 { deep_html.push_str("</table>") }
+    deep_html.push_str(">]; }")
+    let deep_src: str = deep_html.to_str()?
+    let res: Result<DotGraph, DotError> = try parse(deep_src)
+    match res {
+        .Err(e) => assert e.kind == .DepthLimitExceeded,
+        .Ok(_) => assert false,
+    }
+}
+
+test "parser: ports and all 10 compass points (n, ne, e, se, s, sw, w, nw, c, _)" {
+    let src: str = "digraph P {\n  a:f0:n -> b:f1:ne -> c:e -> d:se -> e:s -> f:sw -> g:w -> h:nw -> i:c -> j:_;\n  k:port_only -> m:\"ne\";\n}"
+    let g: DotGraph = parse(src)?
+    assert g.stmts.len() == 2u64
+    match g.stmts[0u64] {
+        .EdgeStmt { lhs, rhs, .. } => {
+            assert lhs == .Node(NodeId {
+                id: Id.ident("a"),
+                port: .Some(Port { id: .Some(Id.ident("f0")), compass: .Some(.N) }),
+            })
+            assert rhs.len() == 9u64
+            assert rhs[0u64] == .Node(NodeId {
+                id: Id.ident("b"),
+                port: .Some(Port { id: .Some(Id.ident("f1")), compass: .Some(.NE) }),
+            })
+            assert rhs[1u64] == .Node(NodeId { id: Id.ident("c"), port: .Some(Port { id: .None, compass: .Some(.E) }) })
+            assert rhs[2u64] == .Node(NodeId { id: Id.ident("d"), port: .Some(Port { id: .None, compass: .Some(.SE) }) })
+            assert rhs[3u64] == .Node(NodeId { id: Id.ident("e"), port: .Some(Port { id: .None, compass: .Some(.S) }) })
+            assert rhs[4u64] == .Node(NodeId { id: Id.ident("f"), port: .Some(Port { id: .None, compass: .Some(.SW) }) })
+            assert rhs[5u64] == .Node(NodeId { id: Id.ident("g"), port: .Some(Port { id: .None, compass: .Some(.W) }) })
+            assert rhs[6u64] == .Node(NodeId { id: Id.ident("h"), port: .Some(Port { id: .None, compass: .Some(.NW) }) })
+            assert rhs[7u64] == .Node(NodeId { id: Id.ident("i"), port: .Some(Port { id: .None, compass: .Some(.C) }) })
+            assert rhs[8u64] == .Node(NodeId { id: Id.ident("j"), port: .Some(Port { id: .None, compass: .Some(.Underscore) }) })
+        }
+        _ => assert false,
+    }
+    match g.stmts[1u64] {
+        .EdgeStmt { lhs, rhs, .. } => {
+            assert lhs == .Node(NodeId {
+                id: Id.ident("k"),
+                port: .Some(Port { id: .Some(Id.ident("port_only")), compass: .None }),
+            })
+            // Quoted "ne" remains a port id rather than a compass point
+            assert rhs[0u64] == .Node(NodeId {
+                id: Id.ident("m"),
+                port: .Some(Port { id: .Some(Id.quoted("ne")), compass: .None }),
+            })
+        }
+        _ => assert false,
+    }
+
+    // Invalid compass point after second colon
+    let bad: Result<DotGraph, DotError> = try parse("digraph { a:f0:north -> b }")
+    match bad {
+        .Err(e) => assert e.kind == .InvalidCompassPoint,
+        .Ok(_) => assert false,
+    }
+}
+
+test "parser: strict edge operator validation (-> vs --) and subgraph nesting guard (64)" {
+    let r1: Result<DotGraph, DotError> = try parse("digraph { a -- b }")
+    match r1 {
+        .Err(e) => assert e.kind == .InvalidEdgeOp,
+        .Ok(_) => assert false,
+    }
+    let r2: Result<DotGraph, DotError> = try parse("graph { a -> b }")
+    match r2 {
+        .Err(e) => assert e.kind == .InvalidEdgeOp,
+        .Ok(_) => assert false,
+    }
+    let r3: Result<DotGraph, DotError> = try parse("graph { subgraph cluster_0 { a -> b } }")
+    match r3 {
+        .Err(e) => assert e.kind == .InvalidEdgeOp,
+        .Ok(_) => assert false,
+    }
+
+    // Subgraph nesting depth 64 succeeds, 65 fails
+    let ok_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    ok_buf.push_str("digraph { ")
+    for _ in 0u64..64u64 { ok_buf.push_str("{ ") }
+    ok_buf.push_str("a")
+    for _ in 0u64..64u64 { ok_buf.push_str(" }") }
+    ok_buf.push_str(" }")
+    let g_ok: DotGraph = parse(ok_buf.to_str()?)?
+    assert g_ok.stmts.len() == 1u64
+
+    let deep_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    deep_buf.push_str("digraph { ")
+    for _ in 0u64..65u64 { deep_buf.push_str("{ ") }
+    deep_buf.push_str("a")
+    for _ in 0u64..65u64 { deep_buf.push_str(" }") }
+    deep_buf.push_str(" }")
+    let r_deep: Result<DotGraph, DotError> = try parse(deep_buf.to_str()?)
+    match r_deep {
+        .Err(e) => assert e.kind == .DepthLimitExceeded,
+        .Ok(_) => assert false,
+    }
+}
+
+test "parser: multiple attribute lists, optional separators, and parse_many" {
+    let src: str = "digraph G1 {\n  rankdir = LR;\n  node [shape=box][color=blue; style=filled, penwidth=2 fontname=Helvetica];\n  a [];\n  a -> b -> { c; d } [weight=3][label=\"go\"];\n}\nstrict graph G2 {\n  x -- y -- z\n}\n"
+    let graphs: Vec<DotGraph> = parse_many(src)?
+    assert graphs.len() == 2u64
+    assert graphs[0u64].directed
+    assert graphs[0u64].id == .Some(Id.ident("G1"))
+    assert !graphs[1u64].directed
+    assert graphs[1u64].strict
+    assert graphs[1u64].id == .Some(Id.ident("G2"))
+
+    // Merged attr_list on `node` has 5 attributes
+    match graphs[0u64].stmts[1u64] {
+        .AttrStmt { target, attrs } => {
+            assert target == .Node
+            assert attrs.len() == 5u64
+            assert attrs[0u64].key.value == "shape"
+            assert attrs[4u64].key.value == "fontname"
+        }
+        _ => assert false,
+    }
+    // Empty `a []` parses as NodeStmt with 0 attrs
+    match graphs[0u64].stmts[2u64] {
+        .NodeStmt { node_id, attrs } => {
+            assert node_id.id == Id.ident("a")
+            assert attrs.is_empty()
+        }
+        _ => assert false,
+    }
+    // Edge stmt after `a []` has merged [weight=3][label="go"]
+    match graphs[0u64].stmts[3u64] {
+        .EdgeStmt { attrs, .. } => {
+            assert attrs.len() == 2u64
+            assert attrs[0u64].key.value == "weight"
+            assert attrs[1u64].key.value == "label"
+        }
+        _ => assert false,
+    }
+
+    // Single-graph `parse` rejects trailing second graph
+    let single_res: Result<DotGraph, DotError> = try parse(src)
+    match single_res {
+        .Err(e) => assert e.kind == .TrailingTokens,
+        .Ok(_) => assert false,
+    }
+
+    // Empty input for parse_many returns 0 graphs; parse fails UnexpectedEof
+    let empty_many: Vec<DotGraph> = parse_many("  // only comment\n")?
+    assert empty_many.is_empty()
+    let empty_single: Result<DotGraph, DotError> = try parse("  // only comment\n")
+    match empty_single {
+        .Err(e) => assert e.kind == .UnexpectedEof,
+        .Ok(_) => assert false,
+    }
+}
+
+test "gallery: Graphviz official Finite State Machine (fsm.dot) and cluster graphs" {
+    let fsm: str = "digraph finite_state_machine {\n  fontname=\"Helvetica,Arial,sans-serif\"\n  node [fontname=\"Helvetica,Arial,sans-serif\"]\n  edge [fontname=\"Helvetica,Arial,sans-serif\"]\n  rankdir=LR;\n  node [shape = doublecircle]; 0 3 4 8;\n  node [shape = circle];\n  0 -> 2 [label = \"SS(B)\"];\n  0 -> 1 [label = \"SS(S)\"];\n  1 -> 3 [label = \"S($$end)\"];\n  2 -> 6 [label = \"SS(b)\"];\n  2 -> 5 [label = \"SS(a)\"];\n  2 -> 4 [label = \"S(A)\"];\n  5 -> 7 [label = \"S(b)\"];\n  5 -> 5 [label = \"S(a)\"];\n  6 -> 6 [label = \"S(b)\"];\n  6 -> 5 [label = \"S(a)\"];\n  7 -> 8 [label = \"S(b)\"];\n  7 -> 5 [label = \"S(a)\"];\n  8 -> 6 [label = \"S(b)\"];\n  8 -> 5 [label = \"S(a)\"];\n}"
+    let g: DotGraph = parse(fsm)?
+    assert g.id == .Some(Id.ident("finite_state_machine"))
+    let resolved: ResolvedGraph = ResolvedGraph.from_dot(g)
+    assert resolved.node_count() == 9u64
+    assert resolved.edge_count() == 14u64
+    // Nodes 0, 3, 4, 8 inherited shape=doublecircle; node 2 inherited shape=circle
+    let .Some(n0) = resolved.get_node("0") else { assert false }
+    assert n0.attr("shape") == .Some(Id.ident("doublecircle"))
+    let .Some(n2) = resolved.get_node("2") else { assert false }
+    assert n2.attr("shape") == .Some(Id.ident("circle"))
+    assert resolved.has_cycle()
+}
+
+test "errors: precise line, column, byte_offset, and error formatting" {
+    let bad_str: Result<DotGraph, DotError> = try parse("digraph {\n  a [label=\"unterminated];\n}")
+    match bad_str {
+        .Err(e) => {
+            assert e.kind == .UnterminatedString
+            assert e.line == 2u64
+            assert e.col == 12u64
+            assert e.byte_offset == 21u64
+            let msg: str = e.format()
+            assert msg.contains("2:12")
+        }
+        .Ok(_) => assert false,
+    }
+
+    let bad_cmt: Result<DotGraph, DotError> = try parse("digraph {\n/* unclosed")
+    match bad_cmt {
+        .Err(e) => {
+            assert e.kind == .UnterminatedComment
+            assert e.line == 2u64
+            assert e.col == 1u64
+        }
+        .Ok(_) => assert false,
+    }
+
+    let bad_html_cmt: Result<DotGraph, DotError> = try parse("digraph { a [label=< <!-- unclosed >]; }")
+    match bad_html_cmt {
+        .Err(e) => assert e.kind == .UnterminatedHtmlComment,
+        .Ok(_) => assert false,
+    }
+
+    let bad_utf8: Result<DotGraph, DotError> = try parse_bytes([0xffu8, 0xfeu8])
+    match bad_utf8 {
+        .Err(e) => assert e.kind == .InvalidUtf8,
+        .Ok(_) => assert false,
+    }
+
+    // Attr list before edge op is invalid per official DOT grammar
+    let bad_edge_attr: Result<DotGraph, DotError> = try parse("digraph { a [] -> b }")
+    match bad_edge_attr {
+        .Err(e) => assert e.kind == .UnexpectedToken,
+        .Ok(_) => assert false,
+    }
+}
+
+test "gallery: Graphviz official cluster.dot and HTML record table structs graph" {
+    let cluster_dot: str = "digraph G {\n  subgraph cluster_0 {\n    style=filled;\n    color=lightgrey;\n    node [style=filled,color=white];\n    a0 -> a1 -> a2 -> a3;\n    label = \"process #1\";\n  }\n  subgraph cluster_1 {\n    node [style=filled];\n    b0 -> b1 -> b2 -> b3;\n    label = \"process #2\";\n    color=blue\n  }\n  start -> a0;\n  start -> b0;\n  a1 -> b3;\n  b2 -> a3;\n  a3 -> a0;\n  a3 -> end;\n  b3 -> end;\n  start [shape=Mdiamond];\n  end [shape=Msquare];\n}"
+    let cg: DotGraph = parse(cluster_dot)?
+    let cr: ResolvedGraph = ResolvedGraph.from_dot(cg)
+    assert cr.node_count() == 10u64
+    assert cr.edge_count() == 13u64
+    assert cr.clusters().len() == 2u64
+    assert cr.clusters()[0u64].id == "cluster_0"
+    assert cr.clusters()[0u64].attr("label") == .Some(Id.quoted("process #1"))
+    assert cr.clusters()[1u64].id == "cluster_1"
+    assert cr.clusters()[1u64].attr("color") == .Some(Id.ident("blue"))
+    assert cr.has_cycle()
+    assert cr.shortest_path("start", "end") == .Some(["start", "a0", "a1", "b3", "end"])
+
+    let html_structs: str = "digraph structs {\n  node [shape=plaintext]\n  struct1 [label=<\n    <TABLE BORDER=\"0\" CELLBORDER=\"1\" CELLSPACING=\"0\">\n      <TR><TD>left</TD><TD PORT=\"f1\">mid dle</TD><TD PORT=\"f2\">right</TD></TR>\n    </TABLE>>];\n  struct2 [label=<\n    <TABLE BORDER=\"0\" CELLBORDER=\"1\" CELLSPACING=\"0\">\n      <TR><TD PORT=\"f0\">one</TD><TD>two</TD></TR>\n    </TABLE>>];\n  struct1:f1 -> struct2:f0;\n  struct1:f2:se -> struct2:f0:nw;\n}"
+    let hg: DotGraph = parse(html_structs)?
+    let hr: ResolvedGraph = ResolvedGraph.from_dot(hg)
+    assert hr.node_count() == 2u64
+    assert hr.edge_count() == 2u64
+    assert hr.edges[0u64].from_port == .Some(Port { id: .Some(Id.ident("f1")), compass: .None })
+    assert hr.edges[0u64].to_port == .Some(Port { id: .Some(Id.ident("f0")), compass: .None })
+    assert hr.edges[1u64].from_port == .Some(Port { id: .Some(Id.ident("f2")), compass: .Some(.SE) })
+    assert hr.edges[1u64].to_port == .Some(Port { id: .Some(Id.ident("f0")), compass: .Some(.NW) })
+    let rt: DotGraph = parse(format_dot(hg))?
+    assert DotGraph.semantic_eq(hg, rt)
+}

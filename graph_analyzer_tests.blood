@@ -1,0 +1,194 @@
+/// Comprehensive tests for `ResolvedGraph.from_dot` and static graph analysis algorithms:
+/// edge chain & subgraph Cartesian product expansion, lexical attribute scoping, strict
+/// deduplication, cluster metadata, degrees/neighbors/roots/leaves, iterative cycle detection,
+/// Kahn deterministic topological sort, iterative Tarjan SCC, and BFS reachability/shortest path.
+namespace graphviz_dot
+
+test "resolved: edge chains and subgraph Cartesian product expansion" {
+    let src: str = "digraph {\n  { a; b } -> { c; d } -> e [color=red];\n  { f -> g } -> h;\n}"
+    let g: ResolvedGraph = ResolvedGraph.from_dot(parse(src)?)
+    // First stmt: {a,b} x {c,d} = 4 edges + {c,d} x {e} = 2 edges -> 6 edges
+    // Second stmt: internal f->g (1 edge) + {f,g} x {h} = 2 edges -> 3 edges
+    assert g.node_count() == 8u64
+    assert g.edge_count() == 9u64
+    assert g.out_degree("a") == 2u64
+    assert g.out_degree("b") == 2u64
+    assert g.in_degree("c") == 2u64
+    assert g.out_degree("c") == 1u64
+    assert g.in_degree("e") == 2u64
+    assert g.neighbors("a") == ["c", "d"]
+    assert g.neighbors("f") == ["g", "h"]
+    assert g.predecessors("e") == ["c", "d"]
+    assert g.roots() == ["a", "b", "f"]
+    assert g.leaves() == ["e", "h"]
+    // Missing node queries return safe empty defaults
+    assert !g.has_node("missing")
+    assert g.in_degree("missing") == 0u64
+    assert g.out_degree("missing") == 0u64
+    assert g.neighbors("missing").is_empty()
+}
+
+test "resolved: lexical attribute inheritance in subgraphs and explicit overrides" {
+    let src: str = "digraph Scope {\n  rankdir=LR;\n  node [shape=box, color=black];\n  edge [style=solid];\n  a;\n  subgraph cluster_inner {\n    label=\"Inner\";\n    node [color=blue, style=filled];\n    edge [style=dashed];\n    b [label=\"Node B\"];\n    b -> c;\n  }\n  d [shape=ellipse];\n  a -> d;\n  a [color=green];\n}"
+    let g: ResolvedGraph = ResolvedGraph.from_dot(parse(src)?)
+    assert g.attr("rankdir") == .Some(Id.ident("LR"))
+
+    // `a` created with shape=box, color=black; later explicit `color=green` overrides color
+    let .Some(na) = g.get_node("a") else { assert false }
+    assert na.attr("shape") == .Some(Id.ident("box"))
+    assert na.attr("color") == .Some(Id.ident("green"))
+    assert na.attr("style").is_none()
+
+    // `b` and `c` inside cluster inherited shape=box + inner color=blue, style=filled
+    let .Some(nb) = g.get_node("b") else { assert false }
+    assert nb.attr("shape") == .Some(Id.ident("box"))
+    assert nb.attr("color") == .Some(Id.ident("blue"))
+    assert nb.attr("style") == .Some(Id.ident("filled"))
+    assert nb.attr("label") == .Some(Id.quoted("Node B"))
+
+    // `d` after cluster does NOT inherit cluster's color=blue or style=filled
+    let .Some(nd) = g.get_node("d") else { assert false }
+    assert nd.attr("shape") == .Some(Id.ident("ellipse"))
+    assert nd.attr("color") == .Some(Id.ident("black"))
+    assert nd.attr("style").is_none()
+
+    // Edge b -> c got dashed; edge a -> d got solid
+    assert g.edges.len() == 2u64
+    assert g.edges[0u64].from == "b" && g.edges[0u64].to == "c"
+    assert g.edges[0u64].attr("style") == .Some(Id.ident("dashed"))
+    assert g.edges[1u64].from == "a" && g.edges[1u64].to == "d"
+    assert g.edges[1u64].attr("style") == .Some(Id.ident("solid"))
+}
+
+test "resolved: strict edge deduplication for directed and undirected graphs" {
+    let dir_src: str = "strict digraph {\n  a -> b [label=\"first\"];\n  a -> b [color=red];\n  b -> a [label=\"rev\"];\n}"
+    let dg: ResolvedGraph = ResolvedGraph.from_dot(parse(dir_src)?)
+    assert dg.edge_count() == 2u64
+    assert dg.edges[0u64].from == "a" && dg.edges[0u64].to == "b"
+    assert dg.edges[0u64].attr("label") == .Some(Id.quoted("first"))
+    assert dg.edges[0u64].attr("color") == .Some(Id.ident("red"))
+    assert dg.edges[1u64].from == "b" && dg.edges[1u64].to == "a"
+
+    let undir_src: str = "strict graph {\n  a -- b [weight=1];\n  b -- a [color=blue];\n  b -- c;\n}"
+    let ug: ResolvedGraph = ResolvedGraph.from_dot(parse(undir_src)?)
+    assert ug.edge_count() == 2u64
+    assert ug.edges[0u64].attr("weight") == .Some(Id.number("1"))
+    assert ug.edges[0u64].attr("color") == .Some(Id.ident("blue"))
+    assert !ug.has_cycle()
+}
+
+test "resolved: clusters and nested clusters metadata" {
+    let src: str = "digraph G {\n  subgraph cluster_outer {\n    label=\"Outer\";\n    a -> b;\n    subgraph cluster_inner {\n      label=\"Inner\";\n      c -> d;\n    }\n  }\n  subgraph non_cluster {\n    e;\n  }\n}"
+    let g: ResolvedGraph = ResolvedGraph.from_dot(parse(src)?)
+    let cs: Vec<ResolvedCluster> = g.clusters()
+    assert cs.len() == 2u64
+    assert cs[0u64].id == "cluster_outer"
+    assert cs[0u64].parent.is_none()
+    assert cs[0u64].attr("label") == .Some(Id.quoted("Outer"))
+    assert cs[0u64].nodes == ["a", "b", "c", "d"]
+
+    assert cs[1u64].id == "cluster_inner"
+    assert cs[1u64].parent == .Some("cluster_outer")
+    assert cs[1u64].attr("label") == .Some(Id.quoted("Inner"))
+    assert cs[1u64].nodes == ["c", "d"]
+}
+
+test "analyzer: Kahn topological sort and cycle detection on DAGs and cyclic graphs" {
+    // Diamond DAG
+    let dag: ResolvedGraph = ResolvedGraph.from_dot(parse("digraph DAG { a -> b; a -> c; b -> d; c -> d; }")?)
+    assert !dag.has_cycle()
+    assert dag.find_cycle().is_none()
+    let .Some(topo) = dag.topological_sort() else { assert false }
+    assert topo == ["a", "b", "c", "d"]
+
+    // Self-loop
+    let self_loop: ResolvedGraph = ResolvedGraph.from_dot(parse("digraph { a -> a }")?)
+    assert self_loop.has_cycle()
+    assert self_loop.find_cycle() == .Some(["a", "a"])
+    assert self_loop.topological_sort().is_none()
+
+    // Directed 3-cycle in second component
+    let cyc_g: ResolvedGraph = ResolvedGraph.from_dot(parse("digraph { x -> y; a -> b -> c -> a; }")?)
+    assert cyc_g.has_cycle()
+    assert cyc_g.topological_sort().is_none()
+    let .Some(cyc) = cyc_g.find_cycle() else { assert false }
+    assert cyc == ["a", "b", "c", "a"]
+
+    // Undirected triangle cycle vs non-strict parallel edge 2-cycle vs tree
+    let u_tree: ResolvedGraph = ResolvedGraph.from_dot(parse("graph { a -- b; b -- c; b -- d; }")?)
+    assert !u_tree.has_cycle()
+
+    let u_tri: ResolvedGraph = ResolvedGraph.from_dot(parse("graph { a -- b -- c -- a; }")?)
+    assert u_tri.has_cycle()
+    let .Some(uc) = u_tri.find_cycle() else { assert false }
+    assert uc.len() == 4u64
+    assert uc[0u64] == uc[3u64]
+
+    let u_par: ResolvedGraph = ResolvedGraph.from_dot(parse("graph { a -- b; a -- b; }")?)
+    assert u_par.has_cycle()
+}
+
+test "analyzer: iterative Tarjan strongly connected components" {
+    // 3 SCCs: {a, b, c} -> {d, e} -> {f} plus isolated {g}
+    let src: str = "digraph SCC {\n  a -> b -> c -> a;\n  b -> d;\n  d -> e -> d;\n  e -> f;\n  g;\n}"
+    let g: ResolvedGraph = ResolvedGraph.from_dot(parse(src)?)
+    let sccs: Vec<Vec<str>> = g.strongly_connected_components()
+    assert sccs.len() == 4u64
+    // Reverse topological condensation order: sink {f}, then {d, e}, then {a, b, c}, then {g}
+    assert sccs[0u64] == ["f"]
+    assert sccs[1u64] == ["d", "e"]
+    assert sccs[2u64] == ["a", "b", "c"]
+    assert sccs[3u64] == ["g"]
+}
+
+test "analyzer: BFS reachable_from and shortest_path" {
+    let src: str = "digraph BFS {\n  s -> a -> b -> t;\n  s -> c -> t;\n  x -> y;\n}"
+    let g: ResolvedGraph = ResolvedGraph.from_dot(parse(src)?)
+    assert g.reachable_from("s") == ["s", "a", "c", "b", "t"]
+    assert g.reachable_from("x") == ["x", "y"]
+    assert g.reachable_from("missing").is_empty()
+
+    // Shortest path prefers 2-hop s -> c -> t over 3-hop s -> a -> b -> t
+    assert g.shortest_path("s", "t") == .Some(["s", "c", "t"])
+    assert g.shortest_path("s", "s") == .Some(["s"])
+    assert g.shortest_path("s", "y").is_none()
+    assert g.shortest_path("t", "s").is_none()
+    assert g.shortest_path("missing", "t").is_none()
+
+    // Undirected BFS works in both directions
+    let ug: ResolvedGraph = ResolvedGraph.from_dot(parse("graph { a -- b -- c; }")?)
+    assert ug.shortest_path("c", "a") == .Some(["c", "b", "a"])
+}
+
+test "analyzer: stack-safe iterative algorithms on 400-node chain and 400-node cycle" {
+    let chain_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    chain_buf.push_str("digraph Deep {\n")
+    for i in 0u64..399u64 {
+        chain_buf.push_str("  n${i} -> n${i + 1u64};\n")
+    }
+    chain_buf.push_str("}\n")
+    let cg: ResolvedGraph = ResolvedGraph.from_dot(parse(chain_buf.to_str()?)?)
+    assert cg.node_count() == 400u64
+    assert !cg.has_cycle()
+    let .Some(topo) = cg.topological_sort() else { assert false }
+    assert topo.len() == 400u64
+    assert topo[0u64] == "n0"
+    assert topo[399u64] == "n399"
+    assert cg.strongly_connected_components().len() == 400u64
+    let .Some(sp) = cg.shortest_path("n0", "n399") else { assert false }
+    assert sp.len() == 400u64
+
+    // Close the chain into a 400-node cycle
+    let cyc_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    cyc_buf.push_str("digraph DeepCycle {\n")
+    for i in 0u64..399u64 {
+        cyc_buf.push_str("  n${i} -> n${i + 1u64};\n")
+    }
+    cyc_buf.push_str("  n399 -> n0;\n}\n")
+    let rg: ResolvedGraph = ResolvedGraph.from_dot(parse(cyc_buf.to_str()?)?)
+    assert rg.has_cycle()
+    assert rg.topological_sort().is_none()
+    let sccs: Vec<Vec<str>> = rg.strongly_connected_components()
+    assert sccs.len() == 1u64
+    assert sccs[0u64].len() == 400u64
+}

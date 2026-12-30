@@ -1,0 +1,353 @@
+/// Complete recursive-descent parser for the official Graphviz DOT Language Specification.
+/// Supports single-graph (`parse`), multi-graph (`parse_many`), UTF-8 byte input (`parse_bytes`),
+/// string concatenation (`"a" + "b"`), strict edge-operator validation (`->` vs `--`),
+/// ports & compass points, subgraph edge endpoints, and `MAX_DEPTH` (64) nesting guards.
+namespace graphviz_dot
+
+priv struct Parser {
+    tokens: Vec<Token>,
+    pos: u64,
+    directed: bool,
+    depth: u64,
+}
+
+priv fn Parser.new(move tokens: Vec<Token>) -> Parser {
+    Parser {
+        tokens,
+        pos: 0u64,
+        directed: true,
+        depth: 0u64,
+    }
+}
+
+priv fn Parser.peek_kind(p: Parser) -> TokenKind {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].kind } else { .Eof }
+}
+
+priv fn Parser.peek_view(p: Parser) -> view Token {
+    let idx: u64 = if p.pos < p.tokens.len() { p.pos } else { p.tokens.len() - 1u64 }
+    p.tokens[idx]
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let idx: u64 = if p.pos < p.tokens.len() { p.pos } else { p.tokens.len() - 1u64 }
+    if p.pos < p.tokens.len() {
+        p.pos += 1u64
+    }
+    p.tokens[idx].clone()
+}
+
+priv fn Parser.err_here(p: Parser, kind: DotErrorKind, message: str) -> DotError {
+    let tok: view Token = p.peek_view()
+    dot_error_pos(kind, message, tok.line, tok.col, tok.byte_offset)
+}
+
+priv fn is_id_token_kind(k: TokenKind) -> bool {
+    k is .Ident | .Number | .Quoted | .Html
+}
+
+priv fn is_edge_op_kind(k: TokenKind) -> bool {
+    k is .Arrow | .DoubleDash
+}
+
+priv fn Parser.expect(mut p: Parser, expected: TokenKind, desc: str) -> Token fails { DotError } {
+    let k: TokenKind = p.peek_kind()
+    if k == expected {
+        return p.advance()
+    }
+    if k == .Eof {
+        fail p.err_here(.UnexpectedEof, "expected ${desc}, found end of input")
+    }
+    fail p.err_here(.UnexpectedToken, "expected ${desc}, found '${p.peek_view().text}'")
+}
+
+/// Parse a DOT `ID`, including `"a" + "b" + ...` double-quoted string concatenation.
+priv fn Parser.parse_id(mut p: Parser) -> Id fails { DotError } {
+    let k: TokenKind = p.peek_kind()
+    if k == .Ident {
+        let tok: Token = p.advance()
+        return Id { kind: .Ident, value: tok.text }
+    }
+    if k == .Number {
+        let tok: Token = p.advance()
+        return Id { kind: .Number, value: tok.text }
+    }
+    if k == .Html {
+        let tok: Token = p.advance()
+        return Id { kind: .Html, value: tok.text }
+    }
+    if k == .Quoted {
+        let tok: Token = p.advance()
+        let acc: str = tok.text
+        while p.peek_kind() == .Plus {
+            let _ = p.advance()
+            if p.peek_kind() != .Quoted {
+                let err_kind: DotErrorKind = if p.peek_kind() == .Eof { .UnexpectedEof } else { .UnexpectedToken }
+                fail p.err_here(err_kind, "expected double-quoted string after '+' concatenation operator")
+            }
+            let rhs: Token = p.advance()
+            acc.push(rhs.text)
+        }
+        return Id { kind: .Quoted, value: acc }
+    }
+    if k == .Eof {
+        fail p.err_here(.UnexpectedEof, "expected identifier, found end of input")
+    }
+    fail p.err_here(.UnexpectedToken, "expected identifier, found '${p.peek_view().text}'")
+}
+
+/// Parse optional `port` after an already-parsed node `Id`:
+/// `port : ':' ID [ ':' compass_pt ] | ':' compass_pt`
+priv fn Parser.parse_port_after_colon(mut p: Parser) -> Port fails { DotError } {
+    let first: Id = p.parse_id()?
+    if p.peek_kind() == .Colon {
+        let _ = p.advance()
+        let second_tok_line: u64 = p.peek_view().line
+        let second_tok_col: u64 = p.peek_view().col
+        let second_tok_off: u64 = p.peek_view().byte_offset
+        let second: Id = p.parse_id()?
+        if second.kind == .Html {
+            fail dot_error_pos(.InvalidCompassPoint, "HTML string is not a valid compass point", second_tok_line, second_tok_col, second_tok_off)
+        }
+        let .Some(c) = CompassPt.from_str(second.value) else {
+            fail dot_error_pos(.InvalidCompassPoint, "invalid compass point '${second.value}' (expected n, ne, e, se, s, sw, w, nw, c, or _)", second_tok_line, second_tok_col, second_tok_off)
+        }
+        return Port { id: .Some(first), compass: .Some(c) }
+    }
+    // Single `:part`: an unquoted Ident matching a compass point is parsed as `:compass_pt`;
+    // quoted strings (e.g. `a:"n"`) or non-compass identifiers remain port IDs.
+    if first.kind == .Ident {
+        if CompassPt.from_str(first.value) is .Some(c) {
+            return Port { id: .None, compass: .Some(c) }
+        }
+    }
+    Port { id: .Some(first), compass: .None }
+}
+
+priv fn Parser.parse_node_id_from(mut p: Parser, move id: Id) -> NodeId fails { DotError } {
+    if p.peek_kind() == .Colon {
+        let _ = p.advance()
+        let port: Port = p.parse_port_after_colon()?
+        return NodeId { id, port: .Some(port) }
+    }
+    NodeId { id, port: .None }
+}
+
+priv fn Parser.parse_node_id(mut p: Parser) -> NodeId fails { DotError } {
+    let id: Id = p.parse_id()?
+    p.parse_node_id_from(move id)?
+}
+
+/// Parse one or more `[ a_list ]` attribute blocks (merging consecutive `[a=1][b=2]` lists).
+priv fn Parser.parse_attr_list(mut p: Parser, required: bool) -> Vec<Attr> fails { DotError } {
+    let attrs: Vec<Attr> = Vec.new<Attr>()
+    if required && p.peek_kind() != .LBracket {
+        let err_kind: DotErrorKind = if p.peek_kind() == .Eof { .UnexpectedEof } else { .UnexpectedToken }
+        fail p.err_here(err_kind, "expected '[' to start attribute list")
+    }
+    while p.peek_kind() == .LBracket {
+        let _ = p.advance()
+        while p.peek_kind() != .RBracket && p.peek_kind() != .Eof {
+            let key: Id = p.parse_id()?
+            let _ = p.expect(.Eq, "'=' in attribute assignment")?
+            let value: Id = p.parse_id()?
+            attrs.push(Attr { key, value })
+            if p.peek_kind() is .Semi | .Comma {
+                let _ = p.advance()
+            }
+        }
+        let _ = p.expect(.RBracket, "']' to close attribute list")?
+    }
+    attrs
+}
+
+priv fn Parser.consume_edge_op(mut p: Parser) fails { DotError } {
+    let k: TokenKind = p.peek_kind()
+    if k == .Arrow {
+        if !p.directed {
+            fail p.err_here(.InvalidEdgeOp, "directed edge operator '->' is not allowed in an undirected 'graph'")
+        }
+        let _ = p.advance()
+        return
+    }
+    if k == .DoubleDash {
+        if p.directed {
+            fail p.err_here(.InvalidEdgeOp, "undirected edge operator '--' is not allowed in a directed 'digraph'")
+        }
+        let _ = p.advance()
+        return
+    }
+    let expected: str = if p.directed { "'->'" } else { "'--'" }
+    let err_kind: DotErrorKind = if k == .Eof { .UnexpectedEof } else { .UnexpectedToken }
+    fail p.err_here(err_kind, "expected edge operator ${expected}")
+}
+
+priv fn Parser.parse_edge_endpoint(mut p: Parser) -> EdgeEndpoint fails { DotError } {
+    let k: TokenKind = p.peek_kind()
+    if k is .KwSubgraph | .LBrace {
+        let sg: Subgraph = p.parse_subgraph()?
+        return .Subgraph(sg)
+    }
+    let nid: NodeId = p.parse_node_id()?
+    .Node(nid)
+}
+
+priv fn Parser.parse_edge_rest(mut p: Parser, move lhs: EdgeEndpoint) -> Stmt fails { DotError } {
+    let rhs: Vec<EdgeEndpoint> = Vec.new<EdgeEndpoint>()
+    while is_edge_op_kind(p.peek_kind()) {
+        p.consume_edge_op()?
+        let ep: EdgeEndpoint = p.parse_edge_endpoint()?
+        rhs.push(move ep)
+    }
+    let attrs: Vec<Attr> = p.parse_attr_list(false)?
+    .EdgeStmt { lhs, rhs, attrs }
+}
+
+priv fn Parser.parse_subgraph(mut p: Parser) -> Subgraph fails { DotError } {
+    if p.depth >= MAX_DEPTH {
+        fail p.err_here(.DepthLimitExceeded, "subgraph nesting exceeded max depth (64)")
+    }
+    let sg_id: Option<Id> = .None
+    if p.peek_kind() == .KwSubgraph {
+        let _ = p.advance()
+        if is_id_token_kind(p.peek_kind()) {
+            sg_id = .Some(p.parse_id()?)
+        }
+    }
+    let _ = p.expect(.LBrace, "'{' to start subgraph")?
+    p.depth += 1u64
+    let stmts: Vec<Stmt> = p.parse_stmt_list()?
+    p.depth -= 1u64
+    let _ = p.expect(.RBrace, "'}' to close subgraph")?
+    Subgraph { id: sg_id, stmts }
+}
+
+priv fn Parser.parse_stmt(mut p: Parser) -> Stmt fails { DotError } {
+    let k: TokenKind = p.peek_kind()
+
+    // `attr_stmt : (graph | node | edge) attr_list`
+    if k == .KwGraph {
+        let _ = p.advance()
+        let attrs: Vec<Attr> = p.parse_attr_list(true)?
+        return .AttrStmt { target: .Graph, attrs }
+    }
+    if k == .KwNode {
+        let _ = p.advance()
+        let attrs: Vec<Attr> = p.parse_attr_list(true)?
+        return .AttrStmt { target: .Node, attrs }
+    }
+    if k == .KwEdge {
+        let _ = p.advance()
+        let attrs: Vec<Attr> = p.parse_attr_list(true)?
+        return .AttrStmt { target: .Edge, attrs }
+    }
+
+    // `subgraph` or `edge_stmt` starting with a subgraph endpoint
+    if k is .KwSubgraph | .LBrace {
+        let sg: Subgraph = p.parse_subgraph()?
+        if is_edge_op_kind(p.peek_kind()) {
+            return p.parse_edge_rest(move .Subgraph(sg))?
+        }
+        return .Subgraph(sg)
+    }
+
+    // `ID '=' ID` | `node_stmt` | `edge_stmt` starting with `node_id`
+    if is_id_token_kind(k) {
+        let id: Id = p.parse_id()?
+        if p.peek_kind() == .Eq {
+            let _ = p.advance()
+            let val: Id = p.parse_id()?
+            return .GraphAttr(Attr { key: id, value: val })
+        }
+        let nid: NodeId = p.parse_node_id_from(move id)?
+        if is_edge_op_kind(p.peek_kind()) {
+            return p.parse_edge_rest(move .Node(nid))?
+        }
+        let attrs: Vec<Attr> = p.parse_attr_list(false)?
+        return .NodeStmt { node_id: nid, attrs }
+    }
+
+    if k == .Eof {
+        fail p.err_here(.UnexpectedEof, "unexpected end of input inside statement list")
+    }
+    fail p.err_here(.UnexpectedToken, "unexpected token '${p.peek_view().text}' at start of statement")
+}
+
+priv fn Parser.parse_stmt_list(mut p: Parser) -> Vec<Stmt> fails { DotError } {
+    let stmts: Vec<Stmt> = Vec.new<Stmt>()
+    while p.peek_kind() != .RBrace && p.peek_kind() != .Eof {
+        let stmt: Stmt = p.parse_stmt()?
+        stmts.push(move stmt)
+        if p.peek_kind() == .Semi {
+            let _ = p.advance()
+        }
+    }
+    stmts
+}
+
+priv fn Parser.parse_graph(mut p: Parser) -> DotGraph fails { DotError } {
+    let strict: bool = false
+    if p.peek_kind() == .KwStrict {
+        strict = true
+        let _ = p.advance()
+    }
+    let directed: bool = match p.peek_kind() {
+        .KwGraph => {
+            let _ = p.advance()
+            false
+        }
+        .KwDigraph => {
+            let _ = p.advance()
+            true
+        }
+        .Eof => fail p.err_here(.UnexpectedEof, "expected 'graph' or 'digraph', found end of input"),
+        _ => fail p.err_here(.UnexpectedToken, "expected 'graph' or 'digraph', found '${p.peek_view().text}'"),
+    }
+    p.directed = directed
+    p.depth = 0u64
+
+    let id: Option<Id> = if is_id_token_kind(p.peek_kind()) {
+        .Some(p.parse_id()?)
+    } else {
+        .None
+    }
+
+    let _ = p.expect(.LBrace, "'{' to start graph body")?
+    let stmts: Vec<Stmt> = p.parse_stmt_list()?
+    let _ = p.expect(.RBrace, "'}' to close graph body")?
+    DotGraph { strict, directed, id, stmts }
+}
+
+/// Parse a single Graphviz DOT graph from UTF-8 source text.
+/// Fails with `DotErrorKind.TrailingTokens` if additional tokens follow the closing `}`.
+pub fn parse(src: str) -> DotGraph fails { DotError } {
+    let tokens: Vec<Token> = tokenize(src)?
+    let p: Parser = Parser.new(move tokens)
+    let g: DotGraph = p.parse_graph()?
+    if p.peek_kind() != .Eof {
+        fail p.err_here(.TrailingTokens, "unexpected trailing token '${p.peek_view().text}' after graph")
+    }
+    g
+}
+
+/// Parse zero or more Graphviz DOT graphs from a single `.dot` source string.
+pub fn parse_many(src: str) -> Vec<DotGraph> fails { DotError } {
+    let tokens: Vec<Token> = tokenize(src)?
+    let p: Parser = Parser.new(move tokens)
+    let graphs: Vec<DotGraph> = Vec.new<DotGraph>()
+    while p.peek_kind() != .Eof {
+        let g: DotGraph = p.parse_graph()?
+        graphs.push(move g)
+    }
+    graphs
+}
+
+/// Parse a single Graphviz DOT graph from raw UTF-8 bytes.
+pub fn parse_bytes(bytes: [u8]) -> DotGraph fails { DotError } {
+    let text: str = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail dot_error_pos(.InvalidUtf8, "input bytes are not valid UTF-8", 1u64, 1u64, 0u64),
+    }
+    parse(text)?
+}

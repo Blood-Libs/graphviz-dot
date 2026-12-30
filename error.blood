@@ -1,0 +1,128 @@
+/// Error types, source position helpers, nesting limits, and deterministic `std.SecureMap`
+/// constructors for the pure Blood Graphviz DOT lexer, parser, and analyzer.
+namespace graphviz_dot
+
+/// Maximum permitted nesting depth for subgraphs and HTML-like strings (`<...>`).
+pub const MAX_DEPTH: u64 = 64u64
+
+/// Category of failure emitted by the Graphviz DOT lexer or parser.
+@derive(Copy, Eq, Show)
+pub enum DotErrorKind {
+    /// Unexpected or illegal character encountered while tokenizing.
+    UnexpectedChar,
+    /// Unterminated double-quoted string literal.
+    UnterminatedString,
+    /// Unterminated C-style block comment (`/* ... */`).
+    UnterminatedComment,
+    /// Unterminated HTML-like string (`<...>`).
+    UnterminatedHtml,
+    /// Unterminated HTML comment (`<!-- ... -->`) inside an HTML-like string.
+    UnterminatedHtmlComment,
+    /// Unexpected token encountered during parsing.
+    UnexpectedToken,
+    /// Unexpected end of input before completing a grammar production.
+    UnexpectedEof,
+    /// Invalid edge operator (`->` used in undirected `graph` or `--` used in `digraph`).
+    InvalidEdgeOp,
+    /// Invalid compass point after second `:` in a node port specification.
+    InvalidCompassPoint,
+    /// Nesting depth exceeded `MAX_DEPTH` (64) in HTML-like strings or subgraphs.
+    DepthLimitExceeded,
+    /// Trailing tokens remained after parsing a complete graph in single-graph mode (`parse`).
+    TrailingTokens,
+    /// Input bytes are not valid UTF-8.
+    InvalidUtf8,
+}
+
+/// Structured Graphviz DOT diagnostic with 1-based `line`/`col` and 0-based `byte_offset`.
+@derive(Eq, Show)
+pub struct DotError {
+    pub kind: DotErrorKind,
+    pub message: str,
+    pub line: u64,
+    pub col: u64,
+    pub byte_offset: u64,
+}
+
+/// Compute 1-based `(line, col)` for `byte_offset` in UTF-8 source text `src`.
+pub fn compute_line_col(src: str, byte_offset: u64) -> (u64, u64) {
+    let n: u64 = src.len()
+    let lim: u64 = if byte_offset < n { byte_offset } else { n }
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    let i: u64 = 0u64
+    while i < lim {
+        let b: u8 = src.byte(i)
+        if b == 10u8 {
+            line += 1u64
+            col = 1u64
+        } else if b != 13u8 {
+            // Advance column on ASCII and UTF-8 leading bytes (ignore continuation bytes 0x80..0xBF).
+            if (b & 0xc0u8) != 0x80u8 {
+                col += 1u64
+            }
+        }
+        i += 1u64
+    }
+    (line, col)
+}
+
+/// Construct a `DotError` computing 1-based `(line, col)` from `src` and `byte_offset`.
+pub fn dot_error_at(kind: DotErrorKind, message: str, src: str, byte_offset: u64) -> DotError {
+    let (line, col): (u64, u64) = compute_line_col(src, byte_offset)
+    DotError {
+        kind,
+        message: message.clone(),
+        line,
+        col,
+        byte_offset,
+    }
+}
+
+/// Construct a `DotError` with explicit `line`, `col`, and `byte_offset`.
+pub fn dot_error_pos(kind: DotErrorKind, message: str, line: u64, col: u64, byte_offset: u64) -> DotError {
+    DotError {
+        kind,
+        message: message.clone(),
+        line,
+        col,
+        byte_offset,
+    }
+}
+
+/// Format a `DotError` as a human-readable diagnostic string.
+pub fn DotError.format(e: DotError) -> str {
+    let kind_str: str = match e.kind {
+        .UnexpectedChar => "unexpected character",
+        .UnterminatedString => "unterminated string",
+        .UnterminatedComment => "unterminated comment",
+        .UnterminatedHtml => "unterminated HTML string",
+        .UnterminatedHtmlComment => "unterminated HTML comment",
+        .UnexpectedToken => "unexpected token",
+        .UnexpectedEof => "unexpected end of input",
+        .InvalidEdgeOp => "invalid edge operator",
+        .InvalidCompassPoint => "invalid compass point",
+        .DepthLimitExceeded => "depth limit exceeded",
+        .TrailingTokens => "trailing tokens",
+        .InvalidUtf8 => "invalid UTF-8",
+    }
+    "${e.line}:${e.col} (byte ${e.byte_offset}): ${kind_str}: ${e.message}"
+}
+
+/// Deterministic 128-bit SipHash key for `std.SecureMap` in pure (`caps: []`) code.
+pub fn dot_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x47u8, 0x52u8, 0x41u8, 0x50u8, 0x48u8, 0x56u8, 0x49u8, 0x5au8,
+        0x2du8, 0x44u8, 0x4fu8, 0x54u8, 0x2du8, 0x30u8, 0x31u8, 0x30u8,
+    ])
+}
+
+/// Create a new deterministic `std.SecureMap<str, V>` (`caps: []`).
+pub fn new_str_map<V>() -> std.SecureMap<str, V> {
+    std.SecureMap.with_key<str, V>(dot_sip_key())
+}
+
+/// Create a new deterministic `std.SecureMap<u64, V>` (`caps: []`).
+pub fn new_u64_map<V>() -> std.SecureMap<u64, V> {
+    std.SecureMap.with_key<u64, V>(dot_sip_key())
+}

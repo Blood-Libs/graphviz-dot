@@ -1,0 +1,918 @@
+/// Canonical Graphviz DOT formatter (minimal safe quoting + AST-equivalent round-trip),
+/// Mermaid flowchart converter (`to_mermaid`), and RFC 8259 JSON exporters (`to_json`,
+/// `resolved_to_json`) built over `std.json.Writer`.
+namespace graphviz_dot
+
+// --- Canonical Graphviz DOT Formatter ---
+
+priv fn push_indent(mut out: std.bytes.Bytes, indent: str, level: u64) {
+    for _ in 0u64..level {
+        out.push_str(indent)
+    }
+}
+
+/// Write a double-quoted DOT string using minimal lossless escaping:
+/// `"` -> `\"`; `\` -> `\\` before `"`, `\`, `\n`, `\r`, or end-of-string (preserving Graphviz
+/// label escapes like `\n`, `\l`, `\r` cleanly while maintaining an exact round-trip bijection).
+priv fn write_quoted_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let n: u64 = s.len()
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            let need_escape: bool = if i + 1u64 >= n {
+                true
+            } else {
+                let nxt: u8 = s.byte(i + 1u64)
+                nxt == 34u8 || nxt == 92u8 || nxt == 10u8 || nxt == 13u8
+            }
+            if need_escape {
+                out.push_byte(92u8)
+                out.push_byte(92u8)
+            } else {
+                out.push_byte(92u8)
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+/// Write a DOT `Id` with minimal safe quoting (preserving HTML `<...>` labels, quoting keywords
+/// and strings containing whitespace/punctuation, and avoiding compass-point ambiguity in ports).
+priv fn write_id(mut out: std.bytes.Bytes, id: Id, guard_compass: bool) {
+    if id.kind == .Html {
+        out.push_byte(60u8)
+        out.push_str(id.value)
+        out.push_byte(62u8)
+        return
+    }
+    if id.kind == .Number && is_valid_dot_number(id.value) {
+        out.push_str(id.value)
+        return
+    }
+    if is_valid_dot_ident(id.value) && !is_dot_keyword(id.value) {
+        if guard_compass && CompassPt.from_str(id.value).is_some() {
+            write_quoted_str(mut out, id.value)
+        } else {
+            out.push_str(id.value)
+        }
+        return
+    }
+    if is_valid_dot_number(id.value) {
+        out.push_str(id.value)
+        return
+    }
+    write_quoted_str(mut out, id.value)
+}
+
+priv fn write_port(mut out: std.bytes.Bytes, port: Port) {
+    match (port.id, port.compass) {
+        (.Some(pid), .Some(c)) => {
+            out.push_byte(58u8)
+            write_id(mut out, pid, false)
+            out.push_byte(58u8)
+            out.push_str(c.as_str())
+        }
+        (.Some(pid), .None) => {
+            out.push_byte(58u8)
+            write_id(mut out, pid, true)
+        }
+        (.None, .Some(c)) => {
+            out.push_byte(58u8)
+            out.push_str(c.as_str())
+        }
+        (.None, .None) => {}
+    }
+}
+
+priv fn write_node_id(mut out: std.bytes.Bytes, nid: NodeId) {
+    write_id(mut out, nid.id, false)
+    if nid.port is .Some(p) {
+        write_port(mut out, p)
+    }
+}
+
+priv fn write_attrs(mut out: std.bytes.Bytes, attrs: Vec<Attr>) {
+    out.push_byte(91u8)
+    for i in 0u64..attrs.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        write_id(mut out, attrs[i].key, false)
+        out.push_byte(61u8)
+        write_id(mut out, attrs[i].value, false)
+    }
+    out.push_byte(93u8)
+}
+
+priv fn write_subgraph(mut out: std.bytes.Bytes, sg: Subgraph, directed: bool, indent: str, level: u64) {
+    if level > MAX_DEPTH + 2u64 {
+        out.push_str("{}")
+        return
+    }
+    if sg.id is .Some(sid) {
+        out.push_str("subgraph ")
+        write_id(mut out, sid, false)
+        out.push_byte(32u8)
+    }
+    if sg.stmts.is_empty() {
+        out.push_str("{}")
+        return
+    }
+    out.push_str("{\n")
+    for i in 0u64..sg.stmts.len() {
+        write_stmt(mut out, sg.stmts[i], directed, indent, level + 1u64)
+    }
+    push_indent(mut out, indent, level)
+    out.push_byte(125u8)
+}
+
+priv fn write_endpoint(mut out: std.bytes.Bytes, ep: EdgeEndpoint, directed: bool, indent: str, level: u64) {
+    match ep {
+        .Node(nid) => write_node_id(mut out, nid),
+        .Subgraph(sg) => write_subgraph(mut out, sg, directed, indent, level),
+    }
+}
+
+priv fn write_stmt(mut out: std.bytes.Bytes, stmt: Stmt, directed: bool, indent: str, level: u64) {
+    if level > MAX_DEPTH + 2u64 {
+        return
+    }
+    push_indent(mut out, indent, level)
+    match stmt {
+        .NodeStmt { node_id, attrs } => {
+            write_node_id(mut out, node_id)
+            if !attrs.is_empty() {
+                out.push_byte(32u8)
+                write_attrs(mut out, attrs)
+            }
+            out.push_str(";\n")
+        }
+        .EdgeStmt { lhs, rhs, attrs } => {
+            let op: str = if directed { " -> " } else { " -- " }
+            write_endpoint(mut out, lhs, directed, indent, level)
+            for i in 0u64..rhs.len() {
+                out.push_str(op)
+                write_endpoint(mut out, rhs[i], directed, indent, level)
+            }
+            if !attrs.is_empty() {
+                out.push_byte(32u8)
+                write_attrs(mut out, attrs)
+            }
+            out.push_str(";\n")
+        }
+        .AttrStmt { target, attrs } => {
+            out.push_str(target.as_str())
+            out.push_byte(32u8)
+            write_attrs(mut out, attrs)
+            out.push_str(";\n")
+        }
+        .GraphAttr(attr) => {
+            write_id(mut out, attr.key, false)
+            out.push_str(" = ")
+            write_id(mut out, attr.value, false)
+            out.push_str(";\n")
+        }
+        .Subgraph(sg) => {
+            write_subgraph(mut out, sg, directed, indent, level)
+            out.push_byte(10u8)
+        }
+    }
+}
+
+/// Format a `DotGraph` as canonical Graphviz DOT with custom indentation string `indent`.
+pub fn format_dot_with_indent(graph: DotGraph, indent: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if graph.strict {
+        out.push_str("strict ")
+    }
+    if graph.directed {
+        out.push_str("digraph ")
+    } else {
+        out.push_str("graph ")
+    }
+    if graph.id is .Some(gid) {
+        write_id(mut out, gid, false)
+        out.push_byte(32u8)
+    }
+    if graph.stmts.is_empty() {
+        out.push_str("{}\n")
+        return out.to_str() ?? ""
+    }
+    out.push_str("{\n")
+    for i in 0u64..graph.stmts.len() {
+        write_stmt(mut out, graph.stmts[i], graph.directed, indent, 1u64)
+    }
+    out.push_str("}\n")
+    out.to_str() ?? ""
+}
+
+/// Format a `DotGraph` as canonical Graphviz DOT with 2-space indentation.
+pub fn format_dot(graph: DotGraph) -> str {
+    format_dot_with_indent(graph, "  ")
+}
+
+// --- Mermaid Flowchart Exporter (`to_mermaid`) ---
+
+priv fn is_mermaid_keyword(s: str) -> bool {
+    eq_ignore_ascii_case(s, "end")
+        || eq_ignore_ascii_case(s, "subgraph")
+        || eq_ignore_ascii_case(s, "graph")
+        || eq_ignore_ascii_case(s, "flowchart")
+        || eq_ignore_ascii_case(s, "direction")
+        || eq_ignore_ascii_case(s, "click")
+        || eq_ignore_ascii_case(s, "style")
+        || eq_ignore_ascii_case(s, "classdef")
+        || eq_ignore_ascii_case(s, "class")
+        || eq_ignore_ascii_case(s, "linkstyle")
+        || eq_ignore_ascii_case(s, "call")
+}
+
+priv fn is_safe_mermaid_ident(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 || is_mermaid_keyword(s) { return false }
+    let b0: u8 = s.byte(0u64)
+    let ok0: bool = (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8) || b0 == 95u8
+    if !ok0 { return false }
+    for i in 1u64..n {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn sanitize_mermaid_base(raw: str) -> str {
+    if is_safe_mermaid_ident(raw) {
+        return raw.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("n_")
+    let n: u64 = raw.len()
+    for i in 0u64..n {
+        let b: u8 = raw.byte(i)
+        let ok: bool = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    out.to_str() ?? "n_"
+}
+
+priv fn allocate_unique_mermaid_id(
+    mut used: std.SecureMap<str, bool>,
+    raw: str,
+) -> str {
+    let base: str = sanitize_mermaid_base(raw)
+    let cand: str = base.clone()
+    let suffix: u64 = 2u64
+    while used.contains_str(cand) {
+        cand = "${base}_${suffix}"
+        suffix += 1u64
+    }
+    used.insert(cand.clone(), true)
+    cand
+}
+
+priv fn allocate_mermaid_id(
+    mut id_map: std.SecureMap<str, str>,
+    mut used: std.SecureMap<str, bool>,
+    raw: str,
+) -> str {
+    if id_map.get_cloned_str(raw) is .Some(existing) {
+        return existing
+    }
+    let cand: str = allocate_unique_mermaid_id(mut used, raw)
+    id_map.insert(raw.clone(), cand.clone())
+    cand
+}
+
+priv fn escape_mermaid_label(raw: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if b == 34u8 {
+            out.push_str("#quot;")
+            i += 1u64
+        } else if b == 13u8 {
+            if i + 1u64 < n && raw.byte(i + 1u64) == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            out.push_str("<br/>")
+        } else if b == 10u8 {
+            out.push_str("<br/>")
+            i += 1u64
+        } else if b == 92u8 && i + 1u64 < n {
+            let nxt: u8 = raw.byte(i + 1u64)
+            if nxt == 110u8 || nxt == 108u8 || nxt == 114u8 {
+                // Graphviz label line breaks (\n, \l, \r) -> Mermaid <br/>
+                out.push_str("<br/>")
+                i += 2u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ascii_contains_icase(haystack: str, needle_lower: str) -> bool {
+    let hlen: u64 = haystack.len()
+    let nlen: u64 = needle_lower.len()
+    if nlen == 0u64 { return true }
+    if hlen < nlen { return false }
+    let limit: u64 = hlen - nlen + 1u64
+    for i in 0u64..limit {
+        let ok: bool = for j in 0u64..nlen {
+            let b: u8 = haystack.byte(i + j)
+            let lb: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if lb != needle_lower.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn mermaid_direction(resolved: ResolvedGraph) -> str {
+    if find_attr_value_icase(resolved.attrs, "rankdir") is .Some(rd) {
+        if eq_ignore_ascii_case(rd.value, "lr") { return "LR" }
+        if eq_ignore_ascii_case(rd.value, "rl") { return "RL" }
+        if eq_ignore_ascii_case(rd.value, "bt") { return "BT" }
+    }
+    "TD"
+}
+
+priv fn write_mermaid_node_decl(
+    mut out: std.bytes.Bytes,
+    node: ResolvedNode,
+    mid: str,
+    level: u64,
+) {
+    push_indent(mut out, "  ", level)
+    let raw_label: str = if find_attr_value_icase(node.attrs, "label") is .Some(lbl) {
+        lbl.value
+    } else {
+        node.id.clone()
+    }
+    let esc_label: str = escape_mermaid_label(raw_label)
+    let shape: str = if find_attr_value_icase(node.attrs, "shape") is .Some(sh) {
+        sh.value
+    } else {
+        ""
+    }
+    out.push_str(mid)
+    if eq_ignore_ascii_case(shape, "diamond") || eq_ignore_ascii_case(shape, "mdiamond") {
+        out.push_str("{\"")
+        out.push_str(esc_label)
+        out.push_str("\"}\n")
+    } else if eq_ignore_ascii_case(shape, "circle") || eq_ignore_ascii_case(shape, "doublecircle") {
+        out.push_str("((\"")
+        out.push_str(esc_label)
+        out.push_str("\"))\n")
+    } else if eq_ignore_ascii_case(shape, "ellipse")
+        || eq_ignore_ascii_case(shape, "oval")
+        || eq_ignore_ascii_case(shape, "stadium")
+    {
+        out.push_str("([\"")
+        out.push_str(esc_label)
+        out.push_str("\"])\n")
+    } else if eq_ignore_ascii_case(shape, "cylinder") {
+        out.push_str("[(\"")
+        out.push_str(esc_label)
+        out.push_str("\")]\n")
+    } else if eq_ignore_ascii_case(shape, "hexagon") {
+        out.push_str("{{\"")
+        out.push_str(esc_label)
+        out.push_str("\"}}\n")
+    } else {
+        out.push_str("[\"")
+        out.push_str(esc_label)
+        out.push_str("\"]\n")
+    }
+}
+
+priv struct MermaidSubgraph {
+    id: str,
+    label: Option<str>,
+    direct_nodes: Vec<str>,
+    children: Vec<MermaidSubgraph>,
+}
+
+priv fn collect_mermaid_subgraphs(
+    stmts: Vec<Stmt>,
+    mut out_subs: Vec<MermaidSubgraph>,
+    mut direct_nodes: Vec<str>,
+    mut direct_seen: std.SecureMap<str, bool>,
+    depth: u64,
+) {
+    if depth > MAX_DEPTH { return }
+    for i in 0u64..stmts.len() {
+        match stmts[i] {
+            .NodeStmt { node_id, .. } => {
+                if !direct_seen.contains_str(node_id.id.value) {
+                    direct_seen.insert(node_id.id.value.clone(), true)
+                    direct_nodes.push(node_id.id.value.clone())
+                }
+            }
+            .EdgeStmt { lhs, rhs, .. } => {
+                collect_mermaid_endpoint(lhs, mut out_subs, mut direct_nodes, mut direct_seen, depth)
+                for j in 0u64..rhs.len() {
+                    collect_mermaid_endpoint(rhs[j], mut out_subs, mut direct_nodes, mut direct_seen, depth)
+                }
+            }
+            .Subgraph(sg) => {
+                collect_mermaid_sg(sg, mut out_subs, mut direct_nodes, mut direct_seen, depth)
+            }
+            .AttrStmt { .. } | .GraphAttr(_) => {}
+        }
+    }
+}
+
+priv fn collect_mermaid_endpoint(
+    ep: EdgeEndpoint,
+    mut out_subs: Vec<MermaidSubgraph>,
+    mut direct_nodes: Vec<str>,
+    mut direct_seen: std.SecureMap<str, bool>,
+    depth: u64,
+) {
+    match ep {
+        .Node(nid) => {
+            if !direct_seen.contains_str(nid.id.value) {
+                direct_seen.insert(nid.id.value.clone(), true)
+                direct_nodes.push(nid.id.value.clone())
+            }
+        }
+        .Subgraph(sg) => {
+            collect_mermaid_sg(sg, mut out_subs, mut direct_nodes, mut direct_seen, depth)
+        }
+    }
+}
+
+priv fn find_subgraph_label(stmts: Vec<Stmt>) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0u64..stmts.len() {
+        match stmts[i] {
+            .GraphAttr(a) => {
+                if eq_ignore_ascii_case(a.key.value, "label") {
+                    found = .Some(a.value.value.clone())
+                }
+            }
+            .AttrStmt { target, attrs } => {
+                if target == .Graph {
+                    if find_attr_value_icase(attrs, "label") is .Some(v) {
+                        found = .Some(v.value)
+                    }
+                }
+            }
+            .NodeStmt { .. } | .EdgeStmt { .. } | .Subgraph(_) => {}
+        }
+    }
+    found
+}
+
+priv fn collect_mermaid_sg(
+    sg: Subgraph,
+    mut out_subs: Vec<MermaidSubgraph>,
+    mut parent_nodes: Vec<str>,
+    mut parent_seen: std.SecureMap<str, bool>,
+    depth: u64,
+) {
+    if depth > MAX_DEPTH { return }
+    if sg.id is .Some(sid) {
+        let children: Vec<MermaidSubgraph> = Vec.new<MermaidSubgraph>()
+        let d_nodes: Vec<str> = Vec.new<str>()
+        let d_seen: std.SecureMap<str, bool> = new_str_map<bool>()
+        let lbl: Option<str> = find_subgraph_label(sg.stmts)
+        collect_mermaid_subgraphs(sg.stmts, mut children, mut d_nodes, mut d_seen, depth + 1u64)
+        out_subs.push(MermaidSubgraph {
+            id: sid.value.clone(),
+            label: lbl,
+            direct_nodes: d_nodes,
+            children,
+        })
+    } else {
+        // Anonymous subgraph `{ rank=same; a; b }`: hoist its nodes/named children to parent
+        collect_mermaid_subgraphs(sg.stmts, mut out_subs, mut parent_nodes, mut parent_seen, depth + 1u64)
+    }
+}
+
+priv fn emit_mermaid_subgraph(
+    mut out: std.bytes.Bytes,
+    msg: MermaidSubgraph,
+    resolved: ResolvedGraph,
+    mut id_map: std.SecureMap<str, str>,
+    mut used: std.SecureMap<str, bool>,
+    mut emitted_nodes: std.SecureMap<str, bool>,
+    level: u64,
+) {
+    if level > MAX_DEPTH + 2u64 { return }
+    let sg_mid: str = allocate_unique_mermaid_id(mut used, msg.id)
+    push_indent(mut out, "  ", level)
+    out.push_str("subgraph ")
+    out.push_str(sg_mid)
+    if msg.label is .Some(lbl) {
+        out.push_str("[\"")
+        out.push_str(escape_mermaid_label(lbl))
+        out.push_str("\"]")
+    }
+    out.push_byte(10u8)
+
+    for i in 0u64..msg.direct_nodes.len() {
+        let nid: str = msg.direct_nodes[i].clone()
+        let mid: str = allocate_mermaid_id(mut id_map, mut used, nid)
+        if !emitted_nodes.contains_str(nid) {
+            emitted_nodes.insert(nid.clone(), true)
+            if resolved.get_node(nid) is .Some(rnode) {
+                write_mermaid_node_decl(mut out, rnode, mid, level + 1u64)
+            }
+        }
+    }
+
+    for c_i in 0u64..msg.children.len() {
+        emit_mermaid_subgraph(mut out, msg.children[c_i], resolved, mut id_map, mut used, mut emitted_nodes, level + 1u64)
+    }
+
+    push_indent(mut out, "  ", level)
+    out.push_str("end\n")
+}
+
+priv fn write_mermaid_edge(
+    mut out: std.bytes.Bytes,
+    edge: ResolvedEdge,
+    directed: bool,
+    from_mid: str,
+    to_mid: str,
+) {
+    let style: str = if find_attr_value_icase(edge.attrs, "style") is .Some(st) { st.value } else { "" }
+    let dir: str = if find_attr_value_icase(edge.attrs, "dir") is .Some(d) { d.value } else { "" }
+    let label_opt: Option<str> = if find_attr_value_icase(edge.attrs, "label") is .Some(lbl) {
+        .Some(escape_mermaid_label(lbl.value))
+    } else {
+        .None
+    }
+
+    let is_invis: bool = ascii_contains_icase(style, "invis")
+    let is_dotted: bool = ascii_contains_icase(style, "dashed") || ascii_contains_icase(style, "dotted")
+    let is_bold: bool = ascii_contains_icase(style, "bold")
+    let eff_directed: bool = directed && !eq_ignore_ascii_case(dir, "none")
+    let is_both: bool = directed && eq_ignore_ascii_case(dir, "both")
+
+    out.push_str("  ")
+    out.push_str(from_mid)
+    out.push_byte(32u8)
+
+    if is_invis {
+        out.push_str("~~~")
+    } else if is_dotted {
+        if label_opt is .Some(lbl) {
+            out.push_str("-. \"")
+            out.push_str(lbl)
+            out.push_str(if eff_directed { "\" .->" } else { "\" .-" })
+        } else {
+            out.push_str(if eff_directed { "-.->" } else { "-.-" })
+        }
+    } else if is_bold {
+        if label_opt is .Some(lbl) {
+            out.push_str("== \"")
+            out.push_str(lbl)
+            out.push_str(if eff_directed { "\" ==>" } else { "\" ===" })
+        } else {
+            out.push_str(if eff_directed { "==>" } else { "===" })
+        }
+    } else {
+        let arrow: str = if is_both {
+            "<-->"
+        } else if eff_directed {
+            "-->"
+        } else {
+            "---"
+        }
+        out.push_str(arrow)
+        if label_opt is .Some(lbl) {
+            out.push_str("|\"")
+            out.push_str(lbl)
+            out.push_str("\"|")
+        }
+    }
+
+    out.push_byte(32u8)
+    out.push_str(to_mid)
+    out.push_byte(10u8)
+}
+
+/// Convert a `DotGraph` directly into a Mermaid flowchart diagram (`flowchart TD|LR|RL|BT`),
+/// preserving `rankdir`, named/cluster subgraphs, node labels/shapes, and edge styles (`-->`, `-.->`, `==>`).
+pub fn to_mermaid(graph: DotGraph) -> str {
+    let resolved: ResolvedGraph = ResolvedGraph.from_dot(graph)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dir: str = mermaid_direction(resolved)
+    out.push_str("flowchart ")
+    out.push_str(dir)
+    out.push_byte(10u8)
+
+    let id_map: std.SecureMap<str, str> = new_str_map<str>()
+    let used: std.SecureMap<str, bool> = new_str_map<bool>()
+    let emitted_nodes: std.SecureMap<str, bool> = new_str_map<bool>()
+
+    // Pre-allocate deterministic Mermaid IDs for all resolved nodes in encounter order.
+    for i in 0u64..resolved.nodes.len() {
+        let _ = allocate_mermaid_id(mut id_map, mut used, resolved.nodes[i].id)
+    }
+
+    // Collect and emit named subgraphs/clusters.
+    let top_subs: Vec<MermaidSubgraph> = Vec.new<MermaidSubgraph>()
+    let top_nodes: Vec<str> = Vec.new<str>()
+    let top_seen: std.SecureMap<str, bool> = new_str_map<bool>()
+    collect_mermaid_subgraphs(graph.stmts, mut top_subs, mut top_nodes, mut top_seen, 0u64)
+
+    for s_i in 0u64..top_subs.len() {
+        emit_mermaid_subgraph(mut out, top_subs[s_i], resolved, mut id_map, mut used, mut emitted_nodes, 1u64)
+    }
+
+    // Emit remaining top-level nodes (always emit if they carry label/shape, or if isolated).
+    for i in 0u64..resolved.nodes.len() {
+        let node: view ResolvedNode = resolved.nodes[i]
+        if emitted_nodes.contains_str(node.id) { continue }
+        let has_label_or_shape: bool = find_attr_value_icase(node.attrs, "label").is_some()
+            || find_attr_value_icase(node.attrs, "shape").is_some()
+        let is_isolated: bool = resolved.out_degree(node.id) == 0u64 && resolved.in_degree(node.id) == 0u64
+        let mid: str = allocate_mermaid_id(mut id_map, mut used, node.id)
+        if has_label_or_shape || is_isolated || mid != node.id {
+            emitted_nodes.insert(node.id.clone(), true)
+            write_mermaid_node_decl(mut out, node.clone(), mid, 1u64)
+        }
+    }
+
+    // Emit all resolved edges.
+    for ei in 0u64..resolved.edges.len() {
+        let edge: view ResolvedEdge = resolved.edges[ei]
+        let from_mid: str = allocate_mermaid_id(mut id_map, mut used, edge.from)
+        let to_mid: str = allocate_mermaid_id(mut id_map, mut used, edge.to)
+        write_mermaid_edge(mut out, edge.clone(), resolved.directed, from_mid, to_mid)
+    }
+
+    out.to_str() ?? ""
+}
+
+// --- RFC 8259 JSON Exporters (`std.json.Writer`) ---
+
+priv fn json_write_id(mut w: std.json.Writer, id: Id) {
+    w.begin_object()
+    w.field_str("kind", id.kind.as_str())
+    w.field_str("value", id.value)
+    w.end_object()
+}
+
+priv fn json_write_opt_id(mut w: std.json.Writer, opt: Option<Id>) {
+    if opt is .Some(id) {
+        json_write_id(mut w, id)
+    } else {
+        w.null()
+    }
+}
+
+priv fn json_write_port(mut w: std.json.Writer, port: Port) {
+    w.begin_object()
+    w.key("id")
+    json_write_opt_id(mut w, port.id)
+    w.key("compass")
+    if port.compass is .Some(c) {
+        w.str(c.as_str())
+    } else {
+        w.null()
+    }
+    w.end_object()
+}
+
+priv fn json_write_opt_port(mut w: std.json.Writer, opt: Option<Port>) {
+    if opt is .Some(p) {
+        json_write_port(mut w, p)
+    } else {
+        w.null()
+    }
+}
+
+priv fn json_write_node_id(mut w: std.json.Writer, nid: NodeId) {
+    w.begin_object()
+    w.key("id")
+    json_write_id(mut w, nid.id)
+    w.key("port")
+    json_write_opt_port(mut w, nid.port)
+    w.end_object()
+}
+
+priv fn json_write_attrs(mut w: std.json.Writer, attrs: Vec<Attr>) {
+    w.begin_array()
+    for i in 0u64..attrs.len() {
+        w.begin_object()
+        w.key("key")
+        json_write_id(mut w, attrs[i].key)
+        w.key("value")
+        json_write_id(mut w, attrs[i].value)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn json_write_subgraph(mut w: std.json.Writer, sg: Subgraph, depth: u64) {
+    w.begin_object()
+    w.key("id")
+    json_write_opt_id(mut w, sg.id)
+    w.key("stmts")
+    json_write_stmts(mut w, sg.stmts, depth + 1u64)
+    w.end_object()
+}
+
+priv fn json_write_endpoint(mut w: std.json.Writer, ep: EdgeEndpoint, depth: u64) {
+    w.begin_object()
+    match ep {
+        .Node(nid) => {
+            w.field_str("type", "node")
+            w.key("node_id")
+            json_write_node_id(mut w, nid)
+        }
+        .Subgraph(sg) => {
+            w.field_str("type", "subgraph")
+            w.key("subgraph")
+            json_write_subgraph(mut w, sg, depth)
+        }
+    }
+    w.end_object()
+}
+
+priv fn json_write_stmt(mut w: std.json.Writer, stmt: Stmt, depth: u64) {
+    w.begin_object()
+    match stmt {
+        .NodeStmt { node_id, attrs } => {
+            w.field_str("type", "node")
+            w.key("node_id")
+            json_write_node_id(mut w, node_id)
+            w.key("attrs")
+            json_write_attrs(mut w, attrs)
+        }
+        .EdgeStmt { lhs, rhs, attrs } => {
+            w.field_str("type", "edge")
+            w.key("lhs")
+            json_write_endpoint(mut w, lhs, depth)
+            w.key("rhs")
+            w.begin_array()
+            for i in 0u64..rhs.len() {
+                json_write_endpoint(mut w, rhs[i], depth)
+            }
+            w.end_array()
+            w.key("attrs")
+            json_write_attrs(mut w, attrs)
+        }
+        .AttrStmt { target, attrs } => {
+            w.field_str("type", "attr")
+            w.field_str("target", target.as_str())
+            w.key("attrs")
+            json_write_attrs(mut w, attrs)
+        }
+        .GraphAttr(attr) => {
+            w.field_str("type", "graph_attr")
+            w.key("key")
+            json_write_id(mut w, attr.key)
+            w.key("value")
+            json_write_id(mut w, attr.value)
+        }
+        .Subgraph(sg) => {
+            w.field_str("type", "subgraph")
+            w.key("id")
+            json_write_opt_id(mut w, sg.id)
+            w.key("stmts")
+            json_write_stmts(mut w, sg.stmts, depth + 1u64)
+        }
+    }
+    w.end_object()
+}
+
+priv fn json_write_stmts(mut w: std.json.Writer, stmts: Vec<Stmt>, depth: u64) {
+    w.begin_array()
+    if depth <= MAX_DEPTH + 2u64 {
+        for i in 0u64..stmts.len() {
+            json_write_stmt(mut w, stmts[i], depth)
+        }
+    }
+    w.end_array()
+}
+
+/// Export a parsed `DotGraph` AST as compact RFC 8259 JSON via `std.json.Writer`.
+pub fn to_json(graph: DotGraph) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("strict", graph.strict)
+    w.field_bool("directed", graph.directed)
+    w.key("id")
+    json_write_opt_id(mut w, graph.id)
+    w.key("stmts")
+    json_write_stmts(mut w, graph.stmts, 0u64)
+    w.end_object()
+    w.finish()
+}
+
+priv fn json_write_flat_attrs(mut w: std.json.Writer, attrs: Vec<Attr>) {
+    w.begin_array()
+    for i in 0u64..attrs.len() {
+        w.begin_object()
+        w.field_str("key", attrs[i].key.value)
+        w.field_str("value", attrs[i].value.value)
+        w.field_str("kind", attrs[i].value.kind.as_str())
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Export a flattened `ResolvedGraph` as compact RFC 8259 JSON via `std.json.Writer`.
+pub fn resolved_to_json(resolved: ResolvedGraph) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("strict", resolved.strict)
+    w.field_bool("directed", resolved.directed)
+    w.key("id")
+    if resolved.id is .Some(gid) {
+        w.str(gid)
+    } else {
+        w.null()
+    }
+    w.key("attrs")
+    json_write_flat_attrs(mut w, resolved.attrs)
+
+    w.key("nodes")
+    w.begin_array()
+    for i in 0u64..resolved.nodes.len() {
+        w.begin_object()
+        w.field_str("id", resolved.nodes[i].id)
+        w.key("attrs")
+        json_write_flat_attrs(mut w, resolved.nodes[i].attrs)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("edges")
+    w.begin_array()
+    for i in 0u64..resolved.edges.len() {
+        w.begin_object()
+        w.field_str("from", resolved.edges[i].from)
+        w.field_str("to", resolved.edges[i].to)
+        w.key("from_port")
+        json_write_opt_port(mut w, resolved.edges[i].from_port)
+        w.key("to_port")
+        json_write_opt_port(mut w, resolved.edges[i].to_port)
+        w.key("attrs")
+        json_write_flat_attrs(mut w, resolved.edges[i].attrs)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("clusters")
+    w.begin_array()
+    for i in 0u64..resolved.clusters.len() {
+        w.begin_object()
+        w.field_str("id", resolved.clusters[i].id)
+        w.key("parent")
+        if resolved.clusters[i].parent is .Some(p) {
+            w.str(p)
+        } else {
+            w.null()
+        }
+        w.key("attrs")
+        json_write_flat_attrs(mut w, resolved.clusters[i].attrs)
+        w.key("nodes")
+        w.begin_array()
+        for j in 0u64..resolved.clusters[i].nodes.len() {
+            w.str(resolved.clusters[i].nodes[j])
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    w.end_object()
+    w.finish()
+}

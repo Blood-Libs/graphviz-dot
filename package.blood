@@ -1,0 +1,10 @@
+/// Pure Blood Graphviz DOT language lexer, parser, AST, resolved graph analyzer
+/// (iterative cycle detection, Kahn topological sort, iterative Tarjan SCC, BFS shortest path),
+/// canonical DOT formatter, Mermaid flowchart converter, and RFC 8259 JSON exporter.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "graphviz_dot"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
