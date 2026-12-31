@@ -1,5 +1,9 @@
 # `graphviz_dot` — Pure Blood Graphviz DOT Parser, Graph Analyzer & Exporters
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/graphviz-dot@v0.1.0 --name graphviz_dot` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood `v0.0.26` implementation of the official [Graphviz DOT Language Specification](https://graphviz.org/doc/info/lang.html), paired with a flattened graph resolver, deterministic stack-safe graph analysis engine, canonical DOT formatter, Mermaid flowchart converter, and RFC 8259 JSON exporter.
 
 - **100% Pure:** `caps: []`, `0 unsafe`, `0 extern service`, zero OS/disk I/O, zero external dependencies (uses `std` and `std.json` only).
@@ -108,6 +112,27 @@ blood check
 blood test --engine vm
 blood lint
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `layout-rs` 0.1.3 using identical fixtures, identical FNV-1a 64-bit output checksums (`5991436478143988936`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 87-graphviz-dot Benchmark Workload (Graphviz DOT Lexing, Parsing & AST Traversal)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.425 ms/call | 0.880 ms/call | **Blood 2.07× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1904 KiB | 2428 KiB | -22% |
+| **Native ELF binary** (stripped release) | 181.8 KiB | 320.2 KiB | -43% |
+| **Release build time** (cold) | 5.0s | 6.2s | 1.2× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.959 ms/call | 1.275 ms/call | **Blood 1.33× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 62.2 KiB / **22.7 KiB** | 40.0 KiB / 14.2 KiB | +60% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 41.9 KiB / **18.2 KiB** | 26.9 KiB / 12.2 KiB | +50% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=27 executed=27 passed=27 failed=0 skipped=0 refused=0` (1.13s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.07× faster natively** (`0.425 ms` vs `0.880 ms`) and **Blood is 1.33× faster in WASM32** (+50% `Oz` gz), with `0 unsafe`, `caps: []`, -43% native ELF, and -22% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
