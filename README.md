@@ -1,8 +1,18 @@
 # `graphviz_dot` — Pure Blood Graphviz DOT Parser, Graph Analyzer & Exporters
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/graphviz-dot@v0.1.0 --name graphviz_dot` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/graphviz-dot/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/graphviz-dot/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/graphviz-dot@v0.1.0 --name graphviz_dot`
+> **Docs & Benchmarks:** [blood-libs.github.io/graphviz-dot/](https://blood-libs.github.io/graphviz-dot/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Web, HTTP & Wire Protocols
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.425 ms | 0.880 ms | **Blood 2.07× faster** |
+| WASM32 `Oz` gz | 18.2 KiB | 12.2 KiB | +50% |
+| Native ELF / RSS | 181.8 KiB / 1904 KiB | 320.2 KiB / 2428 KiB | -43% ELF |
+| LLVM Tests | 27/27 passed (1.13s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure Blood `v0.0.26` implementation of the official [Graphviz DOT Language Specification](https://graphviz.org/doc/info/lang.html), paired with a flattened graph resolver, deterministic stack-safe graph analysis engine, canonical DOT formatter, Mermaid flowchart converter, and RFC 8259 JSON exporter.
 
@@ -116,7 +126,7 @@ blood lint
 <!-- blood-libs:benchmarks:start -->
 ## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `layout-rs` 0.1.3 using identical fixtures, identical FNV-1a 64-bit output checksums (`5991436478143988936`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `layout-rs` 0.1.3 using identical fixtures, identical FNV-1a 64-bit output checksums (`5991436478143988936`), ABBA interleaving, and `5×` liveness gates. Full harness and all 340 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** 87-graphviz-dot Benchmark Workload (Graphviz DOT Lexing, Parsing & AST Traversal)
 
