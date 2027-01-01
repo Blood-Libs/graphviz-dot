@@ -1,0 +1,27 @@
+# graphviz-dot (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Graphviz DOT language parser, AST, subgraphs/ports/HTML labels, graph analyzer (SCC/cycles/toposort), and DOT/Mermaid/JSON exporter
+
+- Version: v0.1.0
+- Package name: graphviz_dot
+- Install: `blood pkg add github:Blood-Libs/graphviz-dot@v0.1.0 --name graphviz_dot`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Media, 3D & Graphics
+- Repository: https://github.com/Blood-Libs/graphviz-dot
+- Docs: https://blood-libs.github.io/graphviz-dot/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.425 ms vs Rust 0.880 ms (2.07x Rust/Blood)
+- WASM32: Blood 0.959 ms vs Rust 1.275 ms
+- Native ELF: Blood 181.8 KiB vs Rust 320.2 KiB (-43%)
+- Peak RSS: Blood 1904 KiB vs Rust 2428 KiB (-22%)
+
+## Modules (6 source files, 4360 LOC, 25 pub fn)
+- `ast.blood` (298 LOC, 3 pub fn, 11 pub types)
+- `error.blood` (128 LOC, 6 pub fn, 3 pub types)
+- `format.blood` (918 LOC, 5 pub fn, 0 pub types)
+- `graph.blood` (1000 LOC, 2 pub fn, 4 pub types)
+- `lexer.blood` (681 LOC, 6 pub fn, 2 pub types)
+- `parser.blood` (353 LOC, 3 pub fn, 0 pub types)
